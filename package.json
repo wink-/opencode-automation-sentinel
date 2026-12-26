@@ -1,0 +1,13 @@
+{
+  "name": "opencode-automation-sentinel",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode V2 server plugin: automation health and expected-artifact watch sentinel with deduped cooldown alerts, history and one-shot follow-ups",
+  "exports": {
+    ".": "./index.ts"
+  },
+  "scripts": {
+    "test": "bun test"
+  }
+}

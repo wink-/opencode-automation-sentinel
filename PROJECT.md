@@ -46,3 +46,4 @@ Catch silent scheduled-work failures before they compound: overdue or failed aut
 ## Stage history
 
 - 2026-12-26: Chartered and built expanded control-room version (health + watches + dedupe/history + follow-up); stage `lab`.
+- 2026-12-26: Independent review hardening, isolated 2.6.7 load evidence, and `lab eval` pass; stage `evaluated`.

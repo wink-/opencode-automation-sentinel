@@ -76,8 +76,8 @@ Options are validated strictly; unknown/malformed options fail plugin setup.
 
 ## Install and verify
 
-1. Copy `index.ts` and `logic.ts` into a plugin directory outside auto-discovery, e.g. `~/.config/opencode/oracle-plugins/automation-sentinel/` (do not put it under auto-discovered `plugins/` while also adding a config entry: that loads the same id twice).
-2. Add the plugin entry `{"package": "./oracle-plugins/automation-sentinel", "options": {...}}` to `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.automation-sentinel` active.
+1. Copy `index.ts` and `logic.ts` into a plugin directory outside auto-discovery, e.g. `~/.config/opencode/local-plugins/automation-sentinel/` (do not put it under auto-discovered `plugins/` while also adding a config entry: that loads the same id twice).
+2. Add the plugin entry `{"package": "./local-plugins/automation-sentinel", "options": {...}}` to `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.automation-sentinel` active.
 3. Call `automation_sentinel_status` (read-only); run `automation_sentinel_check` with `notify: false`; then use `notify: true` or the background timer when `alertSessionID` is configured.
 
 No system packages, network calls or secrets are used by the plugin. Watch reads run in the server process (stat/readFile for configured JSON field checks) and tool-added watches are root-confined, so a session cannot use the watch tool as a file-metadata or JSON-equality oracle outside the project; alert/log messages carry IDs, names, timestamps and reason codes, not file contents or action bodies.
