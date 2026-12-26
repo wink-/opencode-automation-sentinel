@@ -218,6 +218,22 @@ describe("reconcile state", () => {
     const recoverRetry = reconcile(recoverFailed.state, [], 5000, o, false)
     expect(recoverRetry.recovered.map((i) => i.key)).toEqual(["watch:a:stale"])
   })
+  test("a failed recovery-only alert backs off and records alert-failed instead of retrying every sweep", () => {
+    const o = opts({ cooldownMs: 60000, intervalMs: 1000 })
+    const alerting = reconcile(undefined, [issue("watch:a:stale")], 1000, o, false)
+    const recovered = reconcile(alerting.state, [], 2000, o, false)
+    expect(recovered.recovered.map((i) => i.key)).toEqual(["watch:a:stale"])
+    const failed = revertDeliveryFailure(alerting.state, recovered, 2000, o, "alert_prompt_failed")
+    expect(failed.state.recoveryFailures).toBe(1)
+    expect(failed.state.recoveryRetryAt).toBe(3000)
+    expect(Object.keys(failed.state.active)).toEqual(["watch:a:stale"])
+    expect(failed.transitions.some((e) => e.type === "alert-failed" && e.key === "watch:a:stale")).toBe(true)
+    const early = reconcile(failed.state, [], 2500, o, false)
+    expect(early.recovered).toEqual([])
+    expect(Object.keys(early.state.active)).toEqual(["watch:a:stale"])
+    const retry = reconcile(failed.state, [], 3000, o, false)
+    expect(retry.recovered.map((i) => i.key)).toEqual(["watch:a:stale"])
+  })
   test("history is capped at maxHistory", () => {
     const o = opts({ maxHistory: 3, cooldownMs: 1 })
     let state = undefined

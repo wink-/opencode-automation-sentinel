@@ -1,6 +1,6 @@
 // Plugin wiring with a mock @opencode/plugin and mock context: temp files for watches, no server/network.
 import { afterEach, describe, expect, mock, test } from "bun:test"
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs"
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
@@ -272,6 +272,25 @@ describe("watch and history tools", () => {
     expect(f.storage.get("automation-sentinel.watches").some((w: any) => w.id === "new")).toBe(false)
     const missing = await f.run("automation_sentinel_watch", { action: "remove", confirm: true, id: "nope" })
     expect(missing.content).toContain("not found")
+  })
+  test("watch roots follow a symlinked project directory and admit a file given as an allowed root", async () => {
+    const realDir = tempDir()
+    const linkParent = tempDir()
+    const link = join(linkParent, "project-link")
+    symlinkSync(realDir, link)
+    const f = await load({}, { locationDir: link })
+    const future = join(link, "future.json")
+    const added = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "future", path: future } })
+    expect(added.content).toContain("watch added: future")
+    const outsideFile = join(tempDir(), "outside-file.json")
+    writeFileSync(outsideFile, "{}")
+    const g = await load({ allowedWatchRoots: [outsideFile] })
+    const exact = await g.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "exact", path: outsideFile } })
+    expect(exact.content).toContain("watch added: exact")
+    const linkFile = join(realDir, "link-out.json")
+    symlinkSync(outsideFile, linkFile)
+    const escaped = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "escaped", path: linkFile } })
+    expect(escaped.content).toContain("outside the project directory")
   })
   test("configured watches apply even when the stored watch list is empty", async () => {
     const dir = tempDir()

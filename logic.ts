@@ -121,6 +121,8 @@ export type SentinelState = {
   history: HistoryEntry[]
   lastSweepAt?: number
   lastAlertAt?: number
+  recoveryFailures?: number
+  recoveryRetryAt?: number
 }
 
 export type ReconcileResult = {
@@ -482,12 +484,17 @@ export function reconcile(prev: SentinelState | undefined, issues: Issue[], now:
     }
   }
   const recovered: Issue[] = []
-  for (const [key, record] of Object.entries(state.active)) {
-    if (current.has(key)) continue
-    delete state.active[key]
-    const issue: Issue = { key, kind: record.kind, severity: record.severity, id: record.id, name: record.name, message: `recovered: ${record.message}` }
-    recovered.push(issue)
-    transitions.push({ at: now, type: "recovered", key, severity: record.severity, id: record.id, name: record.name, message: issue.message })
+  // If delivering a recovery alert failed, hold the recovery until its backoff expires so every sweep
+  // does not retry the same prompt.
+  const recoveryBlocked = typeof state.recoveryRetryAt === "number" && now < state.recoveryRetryAt
+  if (!recoveryBlocked) {
+    for (const [key, record] of Object.entries(state.active)) {
+      if (current.has(key)) continue
+      delete state.active[key]
+      const issue: Issue = { key, kind: record.kind, severity: record.severity, id: record.id, name: record.name, message: `recovered: ${record.message}` }
+      recovered.push(issue)
+      transitions.push({ at: now, type: "recovered", key, severity: record.severity, id: record.id, name: record.name, message: issue.message })
+    }
   }
   state.lastSweepAt = now
   if (transitions.length > 0) {
@@ -539,6 +546,14 @@ export function revertDeliveryFailure(
   })
   for (const issue of rec.toAlert) {
     transitions.push({ at: now, type: "alert-failed", key: issue.key, severity: issue.severity, id: issue.id, name: issue.name, message: `alert delivery failed (${reason})` })
+  }
+  if (rec.recovered.length > 0) {
+    const failures = (prev?.recoveryFailures ?? 0) + 1
+    next.recoveryFailures = failures
+    next.recoveryRetryAt = now + Math.min(cap, base * 2 ** Math.min(failures - 1, 20))
+    for (const issue of rec.recovered) {
+      transitions.push({ at: now, type: "alert-failed", key: issue.key, severity: issue.severity, id: issue.id, name: issue.name, message: `recovery alert delivery failed (${reason})` })
+    }
   }
   const baseHistory = Array.isArray(prev?.history) ? prev!.history : []
   next.history = [...baseHistory, ...transitions]

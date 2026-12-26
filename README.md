@@ -85,7 +85,7 @@ No system packages, network calls or secrets are used by the plugin. Watch reads
 ## Development
 
 ```bash
-bun test          # 32 unit/wiring tests (mock context + temp files)
+bun test          # 34 unit/wiring tests (mock context + temp files)
 bash eval/evaluate.sh
 bash scripts/lab.sh   # tests + isolated OpenCode 2.6.7 load check when opencode is installed
 ```

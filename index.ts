@@ -105,6 +105,8 @@ function asState(raw: unknown): SentinelState | undefined {
     history: sanitizeHistory(obj.history),
     lastSweepAt: typeof obj.lastSweepAt === "number" && Number.isFinite(obj.lastSweepAt) ? obj.lastSweepAt : undefined,
     lastAlertAt: typeof obj.lastAlertAt === "number" && Number.isFinite(obj.lastAlertAt) ? obj.lastAlertAt : undefined,
+    recoveryFailures: typeof obj.recoveryFailures === "number" && Number.isFinite(obj.recoveryFailures) ? obj.recoveryFailures : undefined,
+    recoveryRetryAt: typeof obj.recoveryRetryAt === "number" && Number.isFinite(obj.recoveryRetryAt) ? obj.recoveryRetryAt : undefined,
   }
 }
 
@@ -159,25 +161,34 @@ export default Plugin.define({
       }
     }
 
+    // Resolve symlinks for the existing prefix of a path and append the not-yet-existing remainder, so a
+    // project directory reached through a symlink still admits a not-yet-created artifact inside it.
+    async function resolveWithSymlinks(target: string): Promise<string> {
+      const absolute = nodePath.resolve(target)
+      let current = absolute
+      const suffix: string[] = []
+      while (true) {
+        try {
+          const real = await realpath(current)
+          return suffix.length > 0 ? nodePath.join(real, ...suffix.reverse()) : real
+        } catch {
+          const parent = nodePath.dirname(current)
+          if (parent === current) return absolute
+          suffix.push(nodePath.basename(current))
+          current = parent
+        }
+      }
+    }
+
     async function withinAllowedRoots(candidate: string): Promise<boolean> {
       const roots = [...options.allowedWatchRoots]
       if (projectDir) roots.push(projectDir)
       if (roots.length === 0) return false
-      let resolvedCandidate: string
-      try {
-        resolvedCandidate = await realpath(candidate)
-      } catch {
-        resolvedCandidate = nodePath.resolve(candidate)
-      }
+      const resolvedCandidate = await resolveWithSymlinks(candidate)
       for (const root of roots) {
-        let resolvedRoot: string
-        try {
-          resolvedRoot = await realpath(root)
-        } catch {
-          resolvedRoot = nodePath.resolve(root)
-        }
+        const resolvedRoot = await resolveWithSymlinks(root)
         const rel = nodePath.relative(resolvedRoot, resolvedCandidate)
-        if (rel !== "" && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) return true
+        if (!rel.startsWith("..") && !nodePath.isAbsolute(rel)) return true
       }
       return false
     }
@@ -260,6 +271,8 @@ export default Plugin.define({
         try {
           await context.session!.prompt({ sessionID: options.alertSessionID!, text: formatAlert(issues, rec.recovered, now, options.tz), delivery: options.alertDelivery })
           delivered = true
+          if (persistState.recoveryFailures !== undefined) delete persistState.recoveryFailures
+          if (persistState.recoveryRetryAt !== undefined) delete persistState.recoveryRetryAt
           log(`alerted issues=${issues.length} new=${rec.toAlert.length} recovered=${rec.recovered.length}`)
         } catch {
           deliveryError = "alert_prompt_failed"
@@ -456,7 +469,7 @@ export default Plugin.define({
     let timer: any
     if (options.intervalMs > 0) {
       timer = setInterval(() => {
-        void runSweep({ notify: true, persist: true, source: "timer" })
+        void runSweep({ notify: true, persist: true, source: "timer" }).catch(() => log("sweep_failed source=timer"))
       }, options.intervalMs)
       if (timer && typeof timer.unref === "function") timer.unref()
     }
