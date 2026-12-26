@@ -4,11 +4,11 @@ title: "opencode-automation-sentinel"
 description: "OpenCode V2 automation control-room plugin: health/overdue detection, expected-artifact watches, deduped cooldown alerts, incident history and one-shot follow-up checks"
 tags: [project, opencode, plugin, automation, observability]
 x-lab-owner: "Oracle"
-x-lab-stage: lab
+x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 plugin that watches automations and expected artifacts, reports issues with deduped cooldown alerts and durable history, and exposes status/check/watch/history/followup tools, verified by tests and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-26T15:45:00Z"
+x-lab-updated: "2026-12-26T15:28:34Z"
 ---
 
 # opencode-automation-sentinel
