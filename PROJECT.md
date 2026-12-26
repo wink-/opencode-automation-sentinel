@@ -8,7 +8,7 @@ x-lab-stage: evaluated
 x-lab-target: "opencode-plugin"
 x-lab-victory: "An OpenCode V2 plugin that watches automations and expected artifacts, reports issues with deduped cooldown alerts and durable history, and exposes status/check/watch/history/followup tools, verified by tests and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-26T20:29:30Z"
+x-lab-updated: "2026-12-26T20:36:44Z"
 ---
 
 # opencode-automation-sentinel
