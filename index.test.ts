@@ -20,10 +20,13 @@ type LoadOpts = {
   logFile?: string
   createFails?: boolean
   listFails?: boolean
+  promptFails?: boolean
+  listDelayMs?: number
+  locationDir?: string
 }
 
 async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {}) {
-  const dir = tempDir()
+  const dir = opts.locationDir ?? tempDir()
   const tools: Record<string, any> = {}
   const lines: string[] = []
   const prompts: any[] = []
@@ -33,6 +36,7 @@ async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {
   if (opts.state !== undefined) storage.set("automation-sentinel.state", opts.state)
   if (opts.watches !== undefined) storage.set("automation-sentinel.watches", opts.watches)
   let automations = opts.automations ?? []
+  let promptFails = opts.promptFails === true
   const options: Record<string, unknown> = { intervalMs: 0, log: (line: string) => lines.push(line), ...rawOptions }
   if (opts.alertSessionID !== undefined) options.alertSessionID = opts.alertSessionID
   if (opts.logFile !== undefined) options.logFile = opts.logFile
@@ -41,11 +45,11 @@ async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {
     location: { directory: dir },
     experimental: {
       automation: {
-        async list() { if (opts.listFails) throw new Error("list down"); return automations },
+        async list() { if (opts.listDelayMs) await new Promise((resolve) => setTimeout(resolve, opts.listDelayMs)); if (opts.listFails) throw new Error("list down"); return automations },
         async create(input: any) { if (opts.createFails) throw new Error("create rejected"); created.push(input); return { id: "aut_new_1", nextDueAt: Date.parse(input.trigger.at), ...input } },
       },
     },
-    session: { async prompt(input: any) { prompts.push(input); return { id: "msg_1" } } },
+    session: { async prompt(input: any) { prompts.push(input); if (promptFails) throw new Error("prompt failed"); return { id: "msg_1" } } },
     storage: {
       async get(key: string) { return storage.get(key) },
       async set(key: string, value: any) { storage.set(key, JSON.parse(JSON.stringify(value))); storageSets.push({ key, value }) },
@@ -54,7 +58,7 @@ async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {
   }
   const cleanup = await plugin.setup(ctx)
   const run = (name: string, input: any = {}) => tools[name].execute(input, { sessionID: "ses_test", agent: "build", messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { ctx, tools, lines, prompts, storage, storageSets, created, dir, run, cleanup, setAutomations: (a: any[]) => { automations = a }, opts: options }
+  return { ctx, tools, lines, prompts, storage, storageSets, created, dir, run, cleanup, setAutomations: (a: any[]) => { automations = a }, setPromptFails: (v: boolean) => { promptFails = v }, opts: options }
 }
 
 describe("setup and wiring", () => {
@@ -123,12 +127,14 @@ describe("status and check tools", () => {
     const quiet = await f.run("automation_sentinel_check", {})
     expect(quiet.content).toContain("notify not requested")
     expect(f.prompts.length).toBe(0)
-    expect(Object.keys(f.storage.get("automation-sentinel.state").active).some((key: string) => key.startsWith("automation:a1:failed:"))).toBe(true)
-    expect(Object.keys(f.storage.get("automation-sentinel.state").active).some((key: string) => key.startsWith("automation:a1:overdue:"))).toBe(true)
+    const activeKeys = Object.keys(f.storage.get("automation-sentinel.state").active)
+    expect(activeKeys).toContain("automation:a1:failed")
+    expect(activeKeys).toContain("automation:a1:overdue")
     const first = await f.run("automation_sentinel_check", { notify: true })
     expect(first.content).toContain("delivery attempted=true")
     expect(f.prompts.length).toBe(1)
     expect(f.prompts[0].sessionID).toBe("ses_alert")
+    expect(f.prompts[0].delivery).toBe("queue")
     expect(f.prompts[0].text).toContain("Automation sentinel")
     expect(f.prompts[0].text).toContain("automation \"Paper\" (a1) last run failed")
     expect(f.prompts[0].text).not.toContain("ses_alert")
@@ -150,6 +156,77 @@ describe("status and check tools", () => {
     expect(again.content).toContain("delivery attempted=false")
     expect(f.prompts.length).toBe(2)
   })
+  test("failed alert delivery rolls back timestamps, logs alert-failed and retries after backoff", async () => {
+    const logFile = join(tempDir(), "sentinel.jsonl")
+    const f = await load({ alertSessionID: "ses_alert", cooldownMs: 60000, intervalMs: 0, maxLogBytes: 100000, logFile }, {
+      automations: [{ id: "a1", name: "Paper", status: "active", trigger: { type: "cron" }, nextDueAt: Date.now() - 600000, lastOutcome: "failed", lastRunAt: Date.now() - 1000, runCount: 1 }],
+      promptFails: true,
+    })
+    const failed = await f.run("automation_sentinel_check", { notify: true })
+    expect(failed.content).toContain("delivery attempted=false")
+    expect(failed.content).toContain("error=alert_prompt_failed")
+    expect(f.prompts.length).toBe(1)
+    const stored = f.storage.get("automation-sentinel.state")
+    const record = stored.active["automation:a1:failed"]
+    expect(record.lastAlertAt).toBeNull()
+    expect(record.deliveryFailures).toBe(1)
+    expect(typeof record.retryAfterAt).toBe("number")
+    expect(stored.lastAlertAt).toBeUndefined()
+    expect(stored.history.some((e: any) => e.type === "alert")).toBe(false)
+    expect(stored.history.some((e: any) => e.type === "alert-failed")).toBe(true)
+    const logged = readFileSync(logFile, "utf-8").trim().split("\n").map((l) => JSON.parse(l))
+    expect(logged.some((e: any) => e.type === "alert-failed")).toBe(true)
+    expect(logged.some((e: any) => e.type === "alert")).toBe(false)
+    const immediate = await f.run("automation_sentinel_check", { notify: true })
+    expect(immediate.content).toContain("delivery attempted=false")
+    expect(f.prompts.length).toBe(1)
+    f.setPromptFails(false)
+    await new Promise((resolve) => setTimeout(resolve, 1100))
+    const retried = await f.run("automation_sentinel_check", { notify: true })
+    expect(retried.content).toContain("delivery attempted=true")
+    expect(f.prompts.length).toBe(2)
+    expect(f.storage.get("automation-sentinel.state").active["automation:a1:failed"].deliveryFailures).toBe(0)
+  })
+  test("a check during an in-flight status sweep still delivers and persists its own sweep", async () => {
+    const f = await load({ alertSessionID: "ses_alert", cooldownMs: 60000 }, {
+      automations: [{ id: "a1", name: "Paper", status: "active", trigger: { type: "cron" }, nextDueAt: Date.now() - 600000, lastOutcome: "failed", runCount: 1 }],
+      listDelayMs: 30,
+    })
+    const statusPromise = f.run("automation_sentinel_status", {})
+    const checkPromise = f.run("automation_sentinel_check", { notify: true })
+    const [status, check] = await Promise.all([statusPromise, checkPromise])
+    expect(status.content).toContain("automation a1")
+    expect(check.content).toContain("delivery attempted=true")
+    expect(f.prompts.length).toBe(1)
+    expect(f.storageSets.some((s) => s.key === "automation-sentinel.state")).toBe(true)
+  })
+  test("corrupted stored state is sanitized instead of crashing tools", async () => {
+    const state = { version: 1, active: { broken: null, bad: "x" }, history: [null, 5, { at: 1, type: "bogus", key: "k" }, { at: 2, type: "alert", key: "k", message: "kept" }] }
+    const f = await load({}, { state })
+    const status = await f.run("automation_sentinel_status", {})
+    expect(status.content).toContain("automation-sentinel at=")
+    const hist = await f.run("automation_sentinel_history", {})
+    expect(hist.content).toContain("alert k kept")
+    expect(hist.content).not.toContain("bogus")
+    const check = await f.run("automation_sentinel_check", {})
+    expect(check.content).toContain("notify not requested")
+  })
+  test("log file rotates at maxLogBytes", async () => {
+    const dir = tempDir()
+    const logFile = join(dir, "sentinel.jsonl")
+    const w1 = join(dir, "w1.json")
+    const w2 = join(dir, "w2.json")
+    const f = await load({ logFile, maxLogBytes: 500, watches: [{ id: "w1", path: w1 }, { id: "w2", path: w2 }] })
+    const first = await f.run("automation_sentinel_check", {})
+    expect(first.content).toContain("issue [error] watch w1")
+    expect(existsSync(logFile)).toBe(true)
+    writeFileSync(w1, "{}")
+    writeFileSync(w2, "{}")
+    const second = await f.run("automation_sentinel_check", {})
+    expect(second.content).toContain("recovered watch w1")
+    expect(existsSync(`${logFile}.1`)).toBe(true)
+    expect(readFileSync(logFile).length).toBeLessThanOrEqual(500)
+  })
   test("dryRun and missing alertSessionID never send prompts", async () => {
     const a = await load({ alertSessionID: "ses_alert", dryRun: true }, { automations: [{ id: "a1", name: "Paper", status: "active", nextDueAt: Date.now() - 600000 }] })
     const r1 = await a.run("automation_sentinel_check", { notify: true })
@@ -169,25 +246,40 @@ describe("status and check tools", () => {
 })
 
 describe("watch and history tools", () => {
-  test("watch list/add/remove validates, persists and reports", async () => {
+  test("watch list/add/remove requires confirm, enforces roots, validates, persists and reports", async () => {
+    const dir = tempDir()
+    const path = join(dir, "artifact.json")
+    const outside = join(tempDir(), "outside.json")
+    writeFileSync(path, "{}")
+    writeFileSync(outside, "{}")
+    const f = await load({ watches: [{ id: "seed", path, maxAgeMs: 100000 }] }, { locationDir: dir })
+    const list = await f.run("automation_sentinel_watch", { action: "list" })
+    expect(list.content).toContain("watch seed")
+    expect((await f.run("automation_sentinel_watch", { action: "add", watch: { id: "x", path: "relative" } })).content).toContain("confirm:true is required")
+    const bad = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "x", path: "relative" } })
+    expect(bad.content).toContain("watch add refused")
+    const escaped = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "x", path: outside } })
+    expect(escaped.content).toContain("outside the project directory")
+    const added = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "new", name: "New", path, jsonField: "a", equals: "1" } })
+    expect(added.content).toContain("watch added: new")
+    expect(f.storage.get("automation-sentinel.watches").some((w: any) => w.id === "new")).toBe(true)
+    const dup = await f.run("automation_sentinel_watch", { action: "add", confirm: true, watch: { id: "new", path } })
+    expect(dup.content).toContain("already exists")
+    const noConfirm = await f.run("automation_sentinel_watch", { action: "remove", id: "new" })
+    expect(noConfirm.content).toContain("confirm:true is required")
+    const removed = await f.run("automation_sentinel_watch", { action: "remove", confirm: true, id: "new" })
+    expect(removed.content).not.toContain("watch new")
+    expect(f.storage.get("automation-sentinel.watches").some((w: any) => w.id === "new")).toBe(false)
+    const missing = await f.run("automation_sentinel_watch", { action: "remove", confirm: true, id: "nope" })
+    expect(missing.content).toContain("not found")
+  })
+  test("configured watches apply even when the stored watch list is empty", async () => {
     const dir = tempDir()
     const path = join(dir, "artifact.json")
     writeFileSync(path, "{}")
-    const f = await load({ watches: [{ id: "seed", path, maxAgeMs: 100000 }] })
+    const f = await load({ watches: [{ id: "seed", path, maxAgeMs: 100000 }] }, { watches: [], locationDir: dir })
     const list = await f.run("automation_sentinel_watch", { action: "list" })
     expect(list.content).toContain("watch seed")
-    const bad = await f.run("automation_sentinel_watch", { action: "add", watch: { id: "x", path: "relative" } })
-    expect(bad.content).toContain("watch add refused")
-    const added = await f.run("automation_sentinel_watch", { action: "add", watch: { id: "new", name: "New", path, jsonField: "a", equals: "1" } })
-    expect(added.content).toContain("watch added: new")
-    expect(f.storage.get("automation-sentinel.watches").some((w: any) => w.id === "new")).toBe(true)
-    const dup = await f.run("automation_sentinel_watch", { action: "add", watch: { id: "new", path } })
-    expect(dup.content).toContain("already exists")
-    const removed = await f.run("automation_sentinel_watch", { action: "remove", id: "seed" })
-    expect(removed.content).not.toContain("watch seed")
-    expect(f.storage.get("automation-sentinel.watches").some((w: any) => w.id === "seed")).toBe(false)
-    const missing = await f.run("automation_sentinel_watch", { action: "remove", id: "nope" })
-    expect(missing.content).toContain("not found")
   })
   test("history tool reads persisted transitions in text and json", async () => {
     const state = { version: 1, active: {}, history: [{ at: 1000, type: "alert", key: "k", message: "m" }, { at: 2000, type: "recovered", key: "r", message: "ok" }] }

@@ -29,7 +29,7 @@ Catch silent scheduled-work failures before they compound: overdue or failed aut
 
 ## Victory criteria
 
-- `bun test` (25 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers its tools.
+- `bun test` (32 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers its tools.
 - Issues are detected, deduped/cooldown'd, recovered and persisted; dry-run/no-alert-session never prompt; followup validates and creates one-shot automation when permitted.
 - Docs state the 2.6.7 automation API limits and scoping.
 
@@ -39,7 +39,7 @@ Catch silent scheduled-work failures before they compound: overdue or failed aut
 
 ## Evaluation plan
 
-- Objective: `bash scripts/test.sh` (`bun test`, 25 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated 2.6.7 server load.
+- Objective: `bash scripts/test.sh` (`bun test`, 32 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated 2.6.7 server load.
 - Judgment: `eval/criteria.md`.
 - Promotion target: `opencode-plugin`; manual install in a host's OpenCode config, requires approval.
 

@@ -1,6 +1,6 @@
 // OpenCode V2 server plugin: automation health + expected-artifact watches + deduped alerts + history/follow-up tools.
 import { Plugin } from "@opencode/plugin"
-import { appendFile, mkdir, readFile, stat } from "node:fs/promises"
+import { appendFile, mkdir, readFile, realpath, rename, stat } from "node:fs/promises"
 import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import {
@@ -11,9 +11,12 @@ import {
   formatStatus,
   parseAutomations,
   reconcile,
+  revertDeliveryFailure,
   validateOptions,
   validateWatch,
+  type AlertRecord,
   type AutomationLike,
+  type HistoryEntry,
   type Issue,
   type Options,
   type SentinelState,
@@ -25,6 +28,8 @@ import {
 
 const STATE_KEY = "automation-sentinel.state"
 const WATCHES_KEY = "automation-sentinel.watches"
+const HISTORY_TYPES = new Set(["issue", "alert", "alert-failed", "recovered", "suppressed"])
+const ISSUE_KINDS = new Set(["automation", "watch", "sentinel"])
 
 type Ctx = {
   options?: unknown
@@ -35,23 +40,71 @@ type Ctx = {
       create(input: unknown): Promise<any>
     }
   }
-  session?: { prompt(input: { sessionID: string; text: string }): Promise<unknown> }
+  session?: { prompt(input: { sessionID: string; text: string; delivery?: "queue" | "steer" }): Promise<unknown> }
   storage: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void> }
   tool?: { transform(callback: (editor: { add(tool: any): void }) => void): Promise<{ dispose?: () => void | Promise<void> }> }
 }
 
 type ToolContext = { sessionID?: string; agent?: string }
 
+function sanitizeRecord(key: string, raw: unknown): AlertRecord | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
+  const r = raw as Record<string, unknown>
+  if (typeof r.kind !== "string" || !ISSUE_KINDS.has(r.kind)) return undefined
+  if (r.severity !== "error" && r.severity !== "warn") return undefined
+  if (typeof r.id !== "string" || typeof r.name !== "string" || typeof r.message !== "string") return undefined
+  if (typeof r.firstSeenAt !== "number" || typeof r.lastSeenAt !== "number") return undefined
+  if (r.lastAlertAt !== null && typeof r.lastAlertAt !== "number") return undefined
+  const record: AlertRecord = {
+    key,
+    kind: r.kind as AlertRecord["kind"],
+    severity: r.severity,
+    id: r.id,
+    name: r.name,
+    message: r.message,
+    firstSeenAt: r.firstSeenAt,
+    lastSeenAt: r.lastSeenAt,
+    lastAlertAt: r.lastAlertAt,
+  }
+  if (typeof r.deliveryFailures === "number" && Number.isFinite(r.deliveryFailures)) record.deliveryFailures = r.deliveryFailures
+  if (typeof r.retryAfterAt === "number" && Number.isFinite(r.retryAfterAt)) record.retryAfterAt = r.retryAfterAt
+  return record
+}
+
+function sanitizeHistory(raw: unknown): HistoryEntry[] {
+  if (!Array.isArray(raw)) return []
+  const entries: HistoryEntry[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue
+    const e = item as Record<string, unknown>
+    if (typeof e.at !== "number" || !Number.isFinite(e.at)) continue
+    if (typeof e.type !== "string" || !HISTORY_TYPES.has(e.type)) continue
+    if (typeof e.key !== "string") continue
+    const entry: HistoryEntry = { at: e.at, type: e.type as HistoryEntry["type"], key: e.key }
+    if (e.severity === "error" || e.severity === "warn") entry.severity = e.severity
+    if (typeof e.id === "string") entry.id = e.id
+    if (typeof e.name === "string") entry.name = e.name
+    if (typeof e.message === "string") entry.message = e.message
+    entries.push(entry)
+  }
+  return entries
+}
+
 function asState(raw: unknown): SentinelState | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined
   const obj = raw as Record<string, unknown>
   if (obj.version !== 1 || !obj.active || typeof obj.active !== "object" || Array.isArray(obj.active)) return undefined
+  const active: Record<string, AlertRecord> = {}
+  for (const [key, value] of Object.entries(obj.active as Record<string, unknown>)) {
+    const record = sanitizeRecord(key, value)
+    if (record) active[key] = record
+  }
   return {
     version: 1,
-    active: obj.active as SentinelState["active"],
-    history: Array.isArray(obj.history) ? (obj.history as SentinelState["history"]) : [],
-    lastSweepAt: typeof obj.lastSweepAt === "number" ? obj.lastSweepAt : undefined,
-    lastAlertAt: typeof obj.lastAlertAt === "number" ? obj.lastAlertAt : undefined,
+    active,
+    history: sanitizeHistory(obj.history),
+    lastSweepAt: typeof obj.lastSweepAt === "number" && Number.isFinite(obj.lastSweepAt) ? obj.lastSweepAt : undefined,
+    lastAlertAt: typeof obj.lastAlertAt === "number" && Number.isFinite(obj.lastAlertAt) ? obj.lastAlertAt : undefined,
   }
 }
 
@@ -64,6 +117,7 @@ export default Plugin.define({
     if (!validation.ok) throw new Error(`automation-sentinel options: ${validation.errors.join("; ")}`)
     const options: Options = validation.options
     const log = options.log ?? ((line: string) => console.error(`[automation-sentinel] ${line}`))
+    const projectDir = context.location?.directory
 
     let state: SentinelState | undefined
     try {
@@ -71,21 +125,22 @@ export default Plugin.define({
     } catch {
       log("state_load_failed")
     }
-    let watches: Watch[] | undefined
+    let watches: Watch[] = []
     try {
       const raw = await context.storage.get(WATCHES_KEY)
       if (Array.isArray(raw)) {
-        const parsed: Watch[] = []
         raw.forEach((item, i) => {
           const res = validateWatch(item, env.home, `watches[${i}]`)
-          if (res.ok && !parsed.some((w) => w.id === res.watch.id)) parsed.push(res.watch)
+          if (res.ok && !watches.some((w) => w.id === res.watch.id)) watches.push(res.watch)
         })
-        watches = parsed
       }
     } catch {
       log("watches_load_failed")
     }
-    watches ??= options.watches.map((w) => ({ ...w }))
+    // Configured watches always apply, even after the stored list was created or emptied by the tool.
+    for (const configured of options.watches) {
+      if (!watches.some((w) => w.id === configured.id)) watches.push({ ...configured })
+    }
 
     async function saveWatches(): Promise<void> {
       try {
@@ -102,6 +157,29 @@ export default Plugin.define({
       } catch {
         log("state_save_failed")
       }
+    }
+
+    async function withinAllowedRoots(candidate: string): Promise<boolean> {
+      const roots = [...options.allowedWatchRoots]
+      if (projectDir) roots.push(projectDir)
+      if (roots.length === 0) return false
+      let resolvedCandidate: string
+      try {
+        resolvedCandidate = await realpath(candidate)
+      } catch {
+        resolvedCandidate = nodePath.resolve(candidate)
+      }
+      for (const root of roots) {
+        let resolvedRoot: string
+        try {
+          resolvedRoot = await realpath(root)
+        } catch {
+          resolvedRoot = nodePath.resolve(root)
+        }
+        const rel = nodePath.relative(resolvedRoot, resolvedCandidate)
+        if (rel !== "" && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) return true
+      }
+      return false
     }
 
     async function observeWatch(watch: Watch): Promise<WatchObservation> {
@@ -123,18 +201,29 @@ export default Plugin.define({
       }
     }
 
-    async function appendLog(transitions: Array<Record<string, unknown>>, now: number): Promise<void> {
+    async function appendLog(transitions: HistoryEntry[], now: number): Promise<void> {
       if (!options.logFile || transitions.length === 0) return
       try {
         await mkdir(nodePath.dirname(options.logFile), { recursive: true })
         const lines = transitions.map((entry) => JSON.stringify({ at: new Date(now).toISOString(), ...entry })).join("\n") + "\n"
+        const bytes = Buffer.byteLength(lines, "utf-8")
+        if (bytes > options.maxLogBytes) {
+          log("log_file_entry_too_large")
+          return
+        }
+        try {
+          const info = await stat(options.logFile)
+          if (info.size + bytes > options.maxLogBytes) await rename(options.logFile, `${options.logFile}.1`)
+        } catch (error: any) {
+          if (error?.code !== "ENOENT") throw error
+        }
         await appendFile(options.logFile, lines, "utf-8")
       } catch {
         log("log_file_write_failed")
       }
     }
 
-    let sweepPromise: Promise<SweepSummary> | undefined
+    let sweepQueue: Promise<unknown> = Promise.resolve()
 
     async function doSweep(opts: { notify: boolean; persist: boolean; source: string }): Promise<SweepSummary> {
       const now = Date.now()
@@ -153,7 +242,7 @@ export default Plugin.define({
         issues.push({ key: "sentinel:automation-list", kind: "sentinel", severity: "warn", id: "automation-list", name: "automation list", message: "automation list is unavailable or failed" })
       }
       const watchStatuses: WatchStatus[] = []
-      for (const watch of watches ?? []) {
+      for (const watch of watches) {
         const obs = await observeWatch(watch)
         const result = checkWatch(watch, obs, now, options.tz)
         watchStatuses.push(result.status)
@@ -161,22 +250,28 @@ export default Plugin.define({
       }
       const deliver = opts.notify && options.notify && !options.dryRun && !!options.alertSessionID
       const trackOnly = !deliver
-      const rec = reconcile(state, issues, now, options, trackOnly)
+      const previous = state
+      const rec = reconcile(previous, issues, now, options, trackOnly)
       let delivered = false
       let deliveryError: string | undefined
+      let persistState = rec.state
+      let logTransitions = rec.transitions
       if (deliver && (rec.toAlert.length > 0 || rec.recovered.length > 0)) {
         try {
-          await context.session!.prompt({ sessionID: options.alertSessionID!, text: formatAlert(issues, rec.recovered, now, options.tz) })
+          await context.session!.prompt({ sessionID: options.alertSessionID!, text: formatAlert(issues, rec.recovered, now, options.tz), delivery: options.alertDelivery })
           delivered = true
           log(`alerted issues=${issues.length} new=${rec.toAlert.length} recovered=${rec.recovered.length}`)
         } catch {
           deliveryError = "alert_prompt_failed"
+          const reverted = revertDeliveryFailure(previous, rec, now, options, deliveryError)
+          persistState = reverted.state
+          logTransitions = reverted.transitions
           log("alert_failed reason=prompt_failed")
         }
       }
       if (opts.persist) {
-        await saveState(rec.state)
-        await appendLog(rec.transitions as any, now)
+        await saveState(persistState)
+        await appendLog(logTransitions, now)
       }
       if (opts.source === "timer") log(`sweep source=timer issues=${issues.length} alerts=${rec.toAlert.length} suppressed=${rec.suppressed} recovered=${rec.recovered.length}`)
       else if (opts.source === "tool") log(`sweep source=tool issues=${issues.length} alerts=${rec.toAlert.length} suppressed=${rec.suppressed} recovered=${rec.recovered.length} delivered=${delivered}`)
@@ -194,12 +289,15 @@ export default Plugin.define({
       }
     }
 
-    async function runSweep(opts: { notify: boolean; persist: boolean; source: string }): Promise<SweepSummary> {
-      if (sweepPromise) return sweepPromise
-      sweepPromise = doSweep(opts).finally(() => {
-        sweepPromise = undefined
-      })
-      return sweepPromise
+    // Swipes are serialized rather than coalesced: a check {notify:true} that arrives during a read-only
+    // status sweep still gets its own delivering/persisting sweep afterwards.
+    function runSweep(opts: { notify: boolean; persist: boolean; source: string }): Promise<SweepSummary> {
+      const next = sweepQueue.then(
+        () => doSweep(opts),
+        () => doSweep(opts),
+      )
+      sweepQueue = next.catch(() => {})
+      return next
     }
 
     const registrations: Array<{ dispose?: () => void | Promise<void> }> = []
@@ -253,12 +351,13 @@ export default Plugin.define({
           })
           editor.add({
             name: "automation_sentinel_watch",
-            description: "List, add or remove expected-artifact watches persisted in plugin storage. Watch: {id, name?, path, maxAgeMs?, minBytes?, jsonField?, equals?}; equals supports ${today} in the configured timezone.",
+            description: "List, add or remove expected-artifact watches persisted in plugin storage. add/remove require confirm:true; tool-added watches must be under the project directory or allowedWatchRoots. Watch reads run in the server process (size/mtime and JSON field equality), never printing file contents. Watch: {id, name?, path, maxAgeMs?, minBytes?, jsonField?, equals?}; equals supports ${today} in the configured timezone.",
             options: { codemode: true },
             input: {
               type: "object",
               properties: {
                 action: { type: "string", enum: ["list", "add", "remove"] },
+                confirm: { type: "boolean" },
                 id: { type: "string" },
                 watch: { type: "object" },
               },
@@ -268,33 +367,34 @@ export default Plugin.define({
             execute: async (input: any) => {
               const action = input?.action
               if (action === "add") {
+                if (input?.confirm !== true) return { content: "watch add refused: confirm:true is required" }
                 const res = validateWatch(input?.watch, env.home, "watch")
                 if (!res.ok) return { content: `watch add refused: ${res.error}` }
-                const list = watches ?? []
-                if (list.some((w) => w.id === res.watch.id)) return { content: `watch add refused: id ${res.watch.id} already exists; remove it first` }
-                list.push(res.watch)
-                watches = list
+                if (!(await withinAllowedRoots(res.watch.path))) {
+                  return { content: "watch add refused: path is outside the project directory and allowedWatchRoots" }
+                }
+                if (watches.some((w) => w.id === res.watch.id)) return { content: `watch add refused: id ${res.watch.id} already exists; remove it first` }
+                watches.push(res.watch)
                 await saveWatches()
                 log(`watch_added id=${res.watch.id}`)
-                return { content: `watch added: ${res.watch.id}\n` + (watches ?? []).map((w) => `watch ${w.id} path=${w.path}`).join("\n") }
+                return { content: `watch added: ${res.watch.id}\n` + watches.map((w) => `watch ${w.id} path=${w.path}`).join("\n") }
               }
               if (action === "remove") {
+                if (input?.confirm !== true) return { content: "watch remove refused: confirm:true is required" }
                 const id = typeof input?.id === "string" ? input.id.trim() : ""
                 if (!id) return { content: "watch remove refused: id is required" }
-                const list = watches ?? []
-                if (!list.some((w) => w.id === id)) return { content: `watch remove refused: id ${id} not found` }
-                watches = list.filter((w) => w.id !== id)
+                if (!watches.some((w) => w.id === id)) return { content: `watch remove refused: id ${id} not found` }
+                watches = watches.filter((w) => w.id !== id)
                 await saveWatches()
                 log(`watch_removed id=${id}`)
-                return { content: (watches ?? []).length === 0 ? "watch removed; no watches remain" : `watch removed: ${id}\n` + (watches ?? []).map((w) => `watch ${w.id} path=${w.path}`).join("\n") }
+                return { content: watches.length === 0 ? "watch removed; no watches remain" : `watch removed: ${id}\n` + watches.map((w) => `watch ${w.id} path=${w.path}`).join("\n") }
               }
-              const list = watches ?? []
-              return { content: list.length === 0 ? "no watches configured" : list.map((w) => `watch ${w.id} name=${JSON.stringify(w.name ?? w.id)} path=${w.path}${w.maxAgeMs !== undefined ? ` maxAgeMs=${w.maxAgeMs}` : ""}${w.minBytes !== undefined ? ` minBytes=${w.minBytes}` : ""}${w.jsonField ? ` jsonField=${w.jsonField} equals=${JSON.stringify(w.equals)}` : ""}`).join("\n") }
+              return { content: watches.length === 0 ? "no watches configured" : watches.map((w) => `watch ${w.id} name=${JSON.stringify(w.name ?? w.id)} path=${w.path}${w.maxAgeMs !== undefined ? ` maxAgeMs=${w.maxAgeMs}` : ""}${w.minBytes !== undefined ? ` minBytes=${w.minBytes}` : ""}${w.jsonField ? ` jsonField=${w.jsonField} equals=${JSON.stringify(w.equals)}` : ""}`).join("\n") }
             },
           })
           editor.add({
             name: "automation_sentinel_history",
-            description: "List recent sentinel transitions from plugin storage (issue, alert, suppressed, recovered); reason/message fields only, no secrets.",
+            description: "List recent sentinel transitions from plugin storage (issue, alert, alert-failed, suppressed, recovered); reason/message fields only, no secrets.",
             options: { codemode: true },
             input: {
               type: "object",
@@ -312,7 +412,7 @@ export default Plugin.define({
           })
           editor.add({
             name: "automation_sentinel_followup",
-            description: "Schedule a one-shot check automation to the configured alert session after delayMinutes (requires confirm:true and alertSessionID). Creates only an at-trigger prompt automation; never edits other automations.",
+            description: "Schedule a one-shot check automation to the configured alert session after delayMinutes (requires confirm:true and alertSessionID). Creates only an at-trigger prompt automation; never edits other automations. One-shot follow-ups accumulate until removed manually.",
             options: { codemode: true },
             input: {
               type: "object",
@@ -329,7 +429,7 @@ export default Plugin.define({
               if (!options.alertSessionID) return { content: "follow-up refused: alertSessionID is not configured" }
               if (!context.experimental?.automation?.create) return { content: "follow-up refused: automation create API is unavailable" }
               const delay = input?.delayMinutes === undefined ? 10 : input.delayMinutes
-              if (typeof delay !== "number" || !Number.isFinite(delay) || delay <= 0 || delay > 1440) return { content: "follow-up refused: delayMinutes must be between 0 and 1440" }
+              if (typeof delay !== "number" || !Number.isFinite(delay) || delay <= 0 || delay > 1440) return { content: "follow-up refused: delayMinutes must be greater than 0 and at most 1440" }
               const note = typeof input?.note === "string" ? input.note.trim().slice(0, 500) : ""
               const now = Date.now()
               const at = new Date(now + delay * 60000).toISOString()
@@ -360,7 +460,7 @@ export default Plugin.define({
       }, options.intervalMs)
       if (timer && typeof timer.unref === "function") timer.unref()
     }
-    log(`active intervalMs=${options.intervalMs} graceMs=${options.graceMs} cooldownMs=${options.cooldownMs} watches=${(watches ?? []).length} expected=${options.expectedAutomations.length} notify=${options.notify} dryRun=${options.dryRun} alertSession=${options.alertSessionID ? "configured" : "none"}`)
+    log(`active intervalMs=${options.intervalMs} graceMs=${options.graceMs} cooldownMs=${options.cooldownMs} watches=${watches.length} expected=${options.expectedAutomations.length} notify=${options.notify} dryRun=${options.dryRun} alertSession=${options.alertSessionID ? "configured" : "none"}`)
 
     return async () => {
       if (timer !== undefined) {

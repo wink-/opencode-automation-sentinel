@@ -10,6 +10,7 @@ import {
   parseAutomations,
   reconcile,
   resolveEquals,
+  revertDeliveryFailure,
   todayInTz,
   validateOptions,
   validateWatch,
@@ -29,7 +30,7 @@ describe("options and watch validation", () => {
   test("defaults", () => {
     const res = validateOptions(undefined, ENV)
     expect(res.ok).toBe(true)
-    if (res.ok) expect(res.options).toMatchObject({ intervalMs: 60000, graceMs: 300000, notify: true, dryRun: false, cooldownMs: 21600000, tz: "America/New_York", watches: [], expectedAutomations: [], maxHistory: 100 })
+    if (res.ok) expect(res.options).toMatchObject({ intervalMs: 60000, graceMs: 300000, notify: true, dryRun: false, cooldownMs: 21600000, tz: "America/New_York", watches: [], expectedAutomations: [], maxHistory: 100, alertDelivery: "queue", allowedWatchRoots: [], maxLogBytes: 5000000 })
   })
   test("strict validation errors", () => {
     const res = validateOptions({
@@ -45,6 +46,7 @@ describe("options and watch validation", () => {
       expectedAutomations: ["a", ""],
       log: "x",
       logFile: "relative",
+      alertDelivery: "shout",
     }, ENV)
     expect(res.ok).toBe(false)
     if (!res.ok) {
@@ -59,8 +61,16 @@ describe("options and watch validation", () => {
       expect(res.errors).toContain("expectedAutomations: must be an array of non-empty strings")
       expect(res.errors).toContain("logFile: must be absolute or start with ~")
       expect(res.errors).toContain("log: must be a function")
+      expect(res.errors).toContain("alertDelivery: must be \"queue\" or \"steer\"")
     }
     expect(validateOptions([], ENV)).toEqual({ ok: false, errors: ["options: must be an object"] })
+    const roots = validateOptions({ allowedWatchRoots: ["~/lab", "rel", ""], maxLogBytes: 0 }, ENV)
+    expect(roots.ok).toBe(false)
+    if (!roots.ok) {
+      expect(roots.errors).toContain("allowedWatchRoots[1]: must be absolute or start with ~")
+      expect(roots.errors).toContain("allowedWatchRoots[2]: must be a non-empty string")
+      expect(roots.errors).toContain("maxLogBytes: must be a positive number")
+    }
   })
   test("valid custom options, watch paths, duplicates and strict watch fields", () => {
     const res = validateOptions({ intervalMs: 0, graceMs: 1, cooldownMs: 2, notify: false, dryRun: true, tz: "UTC", maxHistory: 5, logFile: "~/logs/s.jsonl", expectedAutomations: ["a", "a", "b"], watches: [{ id: "w", path: "~/x.json", maxAgeMs: 1000, jsonField: "a.b", equals: "${today}", minBytes: 2 }] }, ENV)
@@ -79,6 +89,9 @@ describe("options and watch validation", () => {
     expect(validateWatch({ id: "w", path: "/x", extra: 1 }, "/h", "w")).toMatchObject({ ok: false })
     expect(validateWatch({ id: "w", path: "/x", jsonField: "a..b", equals: "x" }, "/h", "w")).toMatchObject({ ok: false })
     expect(validateWatch({ id: "w", path: "/x", jsonField: "a", equals: "x" }, "/h", "w").ok).toBe(true)
+    const custom = validateOptions({ alertDelivery: "steer", allowedWatchRoots: ["~/lab/", "/tmp/watch"], maxLogBytes: 1000 }, ENV)
+    expect(custom.ok).toBe(true)
+    if (custom.ok) expect(custom.options).toMatchObject({ alertDelivery: "steer", allowedWatchRoots: ["/home/tester/lab", "/tmp/watch"], maxLogBytes: 1000 })
   })
 })
 
@@ -117,7 +130,7 @@ describe("watch checks", () => {
     expect(checkWatch(w, { ...ok, jsonError: true }, NOW, "UTC").issue).toMatchObject({ key: "watch:paper:invalid-json" })
     const mismatch = checkWatch(w, { ...ok, json: { date: "2026-12-25" } }, NOW, "UTC")
     expect(mismatch.issue).toMatchObject({ key: "watch:paper:mismatch", severity: "warn" })
-    expect(mismatch.issue?.message).toContain("2026-12-26")
+    expect(mismatch.issue?.message).toContain("does not match the expected value")
     expect(checkWatch(w, { ...ok, json: {} }, NOW, "UTC").status.status).toBe("mismatch")
   })
 })
@@ -134,12 +147,12 @@ describe("automation health", () => {
     const { statuses, issues } = evaluateAutomations(automations, o, NOW)
     expect(statuses.map((s) => s.id)).toEqual(["a1", "a2", "a3", "a4"])
     const keys = issues.map((i) => i.key)
-    expect(keys).toContain("automation:a1:failed:" + String(NOW - 3600000))
-    expect(keys).toContain("automation:a1:overdue:" + String(NOW - 120000))
-    expect(keys).toContain("automation:a3:skipped:" + String(NOW - 1000))
+    expect(keys).toContain("automation:a1:failed")
+    expect(keys).toContain("automation:a1:overdue")
+    expect(keys).toContain("automation:a3:skipped")
     expect(keys).not.toContain("automation:a2:overdue:" + String(NOW - 120000))
     expect(keys).toContain("automation:expected:missing-one:missing")
-    expect(keys.some((k) => k.includes("a4:not-active:paused"))).toBe(true)
+    expect(keys).toContain("automation:a4:not-active")
     expect(issues.every((i) => !JSON.stringify(i).includes("lastOutput"))).toBe(true)
   })
 })
@@ -171,6 +184,39 @@ describe("reconcile state", () => {
     const delivered = reconcile(tracked.state, [issue("watch:a:stale")], 1100, o, false)
     expect(delivered.toAlert.map((i) => i.key)).toEqual(["watch:a:stale"])
     expect(delivered.state.active["watch:a:stale"].lastAlertAt).toBe(1100)
+  })
+  test("suppressed sweeps add no history entries and history stays bounded to real transitions", () => {
+    const o = opts({ cooldownMs: 60000, maxHistory: 10 })
+    const first = reconcile(undefined, [issue("watch:a:stale")], 1000, o, false)
+    let state = first.state
+    for (let i = 0; i < 20; i++) state = reconcile(state, [issue("watch:a:stale")], 2000 + i * 1000, o, false).state
+    expect(state.history.map((e) => e.type)).toEqual(["issue", "alert"])
+  })
+  test("revertDeliveryFailure restores alert timestamps, keeps recovered records, logs alert-failed and backs off", () => {
+    const o = opts({ cooldownMs: 60000, intervalMs: 1000 })
+    const tracked = reconcile(undefined, [issue("watch:a:stale")], 1000, o, true).state
+    const attempted = reconcile(tracked, [issue("watch:a:stale")], 2000, o, false)
+    expect(attempted.toAlert.map((i) => i.key)).toEqual(["watch:a:stale"])
+    const failed = revertDeliveryFailure(tracked, attempted, 2000, o, "alert_prompt_failed")
+    expect(failed.state.active["watch:a:stale"].lastAlertAt).toBeNull()
+    expect(failed.state.active["watch:a:stale"].deliveryFailures).toBe(1)
+    expect(failed.state.active["watch:a:stale"].retryAfterAt).toBe(3000)
+    expect(failed.state.lastAlertAt).toBeUndefined()
+    expect(failed.transitions.some((e) => e.type === "alert")).toBe(false)
+    expect(failed.transitions.some((e) => e.type === "alert-failed")).toBe(true)
+    const early = reconcile(failed.state, [issue("watch:a:stale")], 2500, o, false)
+    expect(early.toAlert).toEqual([])
+    expect(early.suppressed).toBe(1)
+    const retry = reconcile(failed.state, [issue("watch:a:stale")], 3000, o, false)
+    expect(retry.toAlert.map((i) => i.key)).toEqual(["watch:a:stale"])
+    // A recovery whose alert fails is restored for the next sweep instead of being lost.
+    const recoverAttempt = reconcile(retry.state, [], 4000, o, false)
+    expect(recoverAttempt.recovered.map((i) => i.key)).toEqual(["watch:a:stale"])
+    const recoverFailed = revertDeliveryFailure(retry.state, recoverAttempt, 4000, o, "alert_prompt_failed")
+    expect(Object.keys(recoverFailed.state.active)).toEqual(["watch:a:stale"])
+    expect(recoverFailed.transitions.some((e) => e.type === "recovered")).toBe(false)
+    const recoverRetry = reconcile(recoverFailed.state, [], 5000, o, false)
+    expect(recoverRetry.recovered.map((i) => i.key)).toEqual(["watch:a:stale"])
   })
   test("history is capped at maxHistory", () => {
     const o = opts({ maxHistory: 3, cooldownMs: 1 })
@@ -209,5 +255,6 @@ describe("formatting", () => {
     expect(formatHistory([], 5)).toBe("history empty")
     expect(formatHistory([{ at: NOW, type: "alert", key: "k", message: "m" }], 5)).toContain("alert k m")
     expect(formatHistory([{ at: NOW, type: "alert", key: "a" }, { at: NOW, type: "alert", key: "b" }], 1)).not.toContain("alert a")
+    expect(formatHistory([null as any, { at: NOW, type: "alert", key: "ok" }], 5)).toContain("alert ok")
   })
 })

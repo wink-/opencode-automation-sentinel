@@ -16,11 +16,11 @@ Scheduled work (Daily Paper, Blood watch, nightly free-agent runs, starter check
 
 - Sweep automations (failed/late/skipped/overdue ignoring running; expected missing/non-active) and expected artifact watches (exists/file/size/freshness/JSON field with `${today}` in tz).
 - Use stable per-issue keys and reconcile with cooldown, recovery reporting, persisted state/history and optional JSONL log; read-only status uses `trackOnly` so it never suppresses real alerts.
-- Deliver at most one concise prompt per sweep to configured `alertSessionID`; dry-run/no-session never prompts; failures are logged without retries.
+- Deliver at most one concise prompt per sweep to configured `alertSessionID` with `delivery: "queue"` by default; dry-run/no-session never prompts; a failed delivery is rolled back, journaled as `alert-failed`, and retried with backoff. Tool-added watches require confirm and stay under the project directory/allowed roots.
 - Provide explicit tools including a confirmed `automation_sentinel_followup` that creates a new one-shot at-trigger prompt automation; never modify or delete existing automations.
 
 ## Consequences
 
 - Operators get a status/check/history workflow and one-shot scheduling despite the missing automation-update API.
 - Watch state and history are local plugin storage; logs/reasons avoid raw file content and action bodies.
-- Delivery failure after state update can delay retries until cooldown; documented as best-effort alerting.
+- Alerting remains best-effort: delivery failures are retried with exponential backoff and do not falsely consume the cooldown or report delivered alerts.

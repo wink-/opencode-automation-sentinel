@@ -24,6 +24,9 @@ export type Options = {
   watches: Watch[]
   expectedAutomations: string[]
   maxHistory: number
+  alertDelivery: "queue" | "steer"
+  allowedWatchRoots: string[]
+  maxLogBytes: number
   logFile?: string
   log?: (line: string, fields?: Record<string, unknown>) => void
 }
@@ -98,11 +101,13 @@ export type AlertRecord = {
   firstSeenAt: number
   lastSeenAt: number
   lastAlertAt: number | null
+  deliveryFailures?: number
+  retryAfterAt?: number
 }
 
 export type HistoryEntry = {
   at: number
-  type: "issue" | "alert" | "recovered" | "suppressed"
+  type: "issue" | "alert" | "alert-failed" | "recovered" | "suppressed"
   key: string
   severity?: Severity
   id?: string
@@ -150,6 +155,9 @@ export const OPTION_KEYS = [
   "watches",
   "expectedAutomations",
   "maxHistory",
+  "alertDelivery",
+  "allowedWatchRoots",
+  "maxLogBytes",
   "logFile",
   "log",
 ] as const
@@ -164,6 +172,8 @@ export const DEFAULTS = {
   cooldownMs: 21600000,
   tz: "America/New_York",
   maxHistory: 100,
+  alertDelivery: "queue",
+  maxLogBytes: 5_000_000,
 }
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v)
@@ -230,6 +240,7 @@ export function validateOptions(raw: unknown, env: { home: string }): Validation
     ...DEFAULTS,
     watches: [],
     expectedAutomations: [],
+    allowedWatchRoots: [],
   }
   for (const key of ["intervalMs", "graceMs", "cooldownMs"] as const) {
     if (raw[key] !== undefined) {
@@ -256,6 +267,27 @@ export function validateOptions(raw: unknown, env: { home: string }): Validation
   if (raw.maxHistory !== undefined) {
     if (!finite(raw.maxHistory) || !Number.isInteger(raw.maxHistory) || raw.maxHistory <= 0) errors.push("maxHistory: must be a positive whole number")
     else options.maxHistory = raw.maxHistory as number
+  }
+  if (raw.alertDelivery !== undefined) {
+    if (raw.alertDelivery !== "queue" && raw.alertDelivery !== "steer") errors.push("alertDelivery: must be \"queue\" or \"steer\"")
+    else options.alertDelivery = raw.alertDelivery
+  }
+  if (raw.allowedWatchRoots !== undefined) {
+    if (!Array.isArray(raw.allowedWatchRoots)) errors.push("allowedWatchRoots: must be an array of paths")
+    else {
+      const roots: string[] = []
+      raw.allowedWatchRoots.forEach((item, i) => {
+        if (!nonEmpty(item)) { errors.push(`allowedWatchRoots[${i}]: must be a non-empty string`); return }
+        const p = expandPath(item as string, env.home)
+        if (!p.startsWith("/") && !/^[A-Za-z]:[\\/]/.test(p)) errors.push(`allowedWatchRoots[${i}]: must be absolute or start with ~`)
+        else roots.push(p.replace(/\/+$/, "") || "/")
+      })
+      if (roots.length > 0) options.allowedWatchRoots = [...new Set(roots)]
+    }
+  }
+  if (raw.maxLogBytes !== undefined) {
+    if (!finite(raw.maxLogBytes) || raw.maxLogBytes <= 0) errors.push("maxLogBytes: must be a positive number")
+    else options.maxLogBytes = Math.floor(raw.maxLogBytes)
   }
   if (raw.logFile !== undefined) {
     if (!nonEmpty(raw.logFile)) errors.push("logFile: must be a non-empty path")
@@ -346,8 +378,8 @@ export function checkWatch(watch: Watch, obs: WatchObservation, now: number, tz:
     const actual = dottedField(obs.json, watch.jsonField)
     const expected = resolveEquals(watch.equals, tz, now)
     if (typeof actual !== "string" || actual !== expected) {
-      const status: WatchStatus = { ...base, status: "mismatch", reason: `field ${watch.jsonField} does not equal ${expected}`, size: obs.size, mtimeMs: obs.mtimeMs }
-      return { status, issue: { key: `watch:${watch.id}:mismatch`, kind: "watch", severity: "warn", id: watch.id, name, message: `watch "${name}" field ${watch.jsonField} does not equal expected "${expected}"` } }
+      const status: WatchStatus = { ...base, status: "mismatch", reason: `field ${watch.jsonField} does not match the expected value`, size: obs.size, mtimeMs: obs.mtimeMs }
+      return { status, issue: { key: `watch:${watch.id}:mismatch`, kind: "watch", severity: "warn", id: watch.id, name, message: `watch "${name}" field ${watch.jsonField} does not match the expected value` } }
     }
   }
   return { status: { ...base, status: "ok", size: obs.size, mtimeMs: obs.mtimeMs } }
@@ -376,15 +408,13 @@ export function evaluateAutomations(automations: AutomationLike[], options: Opti
       running,
     })
     if (item.lastOutcome === "failed") {
-      const runKey = typeof item.lastRunAt === "number" ? String(item.lastRunAt) : `run${typeof item.runCount === "number" ? item.runCount : 0}`
-      issues.push({ key: `automation:${id}:failed:${runKey}`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) last run failed${typeof item.lastRunAt === "number" ? ` at ${new Date(item.lastRunAt).toISOString()}` : ""}` })
+      issues.push({ key: `automation:${id}:failed`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) last run failed${typeof item.lastRunAt === "number" ? ` at ${new Date(item.lastRunAt).toISOString()}` : ""}` })
     } else if (item.lastOutcome === "late" || item.lastOutcome === "skipped") {
-      const runKey = typeof item.lastRunAt === "number" ? String(item.lastRunAt) : `run${typeof item.runCount === "number" ? item.runCount : 0}`
-      issues.push({ key: `automation:${id}:${item.lastOutcome}:${runKey}`, kind: "automation", severity: "warn", id, name, message: `automation "${name}" (${id}) last run was ${item.lastOutcome}` })
+      issues.push({ key: `automation:${id}:${item.lastOutcome}`, kind: "automation", severity: "warn", id, name, message: `automation "${name}" (${id}) last run was ${item.lastOutcome}` })
     }
     if (status === "active" && !running && typeof item.nextDueAt === "number" && item.nextDueAt + options.graceMs < now) {
       const overdueMin = Math.round((now - item.nextDueAt) / 60000)
-      issues.push({ key: `automation:${id}:overdue:${item.nextDueAt}`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) is overdue by ${overdueMin} min (due ${new Date(item.nextDueAt).toISOString()})` })
+      issues.push({ key: `automation:${id}:overdue`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) is overdue by ${overdueMin} min (due ${new Date(item.nextDueAt).toISOString()})` })
     }
   }
   for (const ref of options.expectedAutomations) {
@@ -392,7 +422,7 @@ export function evaluateAutomations(automations: AutomationLike[], options: Opti
     if (!match || !match.id) {
       issues.push({ key: `automation:expected:${ref}:missing`, kind: "automation", severity: "error", id: ref, name: ref, message: `expected automation "${ref}" was not found` })
     } else if (match.status !== "active") {
-      issues.push({ key: `automation:${match.id}:not-active:${match.status ?? "unknown"}`, kind: "automation", severity: "warn", id: match.id, name: typeof match.name === "string" ? match.name : match.id, message: `expected automation "${ref}" is ${match.status ?? "inactive"}, not active` })
+      issues.push({ key: `automation:${match.id}:not-active`, kind: "automation", severity: "warn", id: match.id, name: typeof match.name === "string" ? match.name : match.id, message: `expected automation "${ref}" is ${match.status ?? "inactive"}, not active` })
     }
   }
   return { statuses, issues }
@@ -436,9 +466,12 @@ export function reconcile(prev: SentinelState | undefined, issues: Issue[], now:
       existing.lastSeenAt = now
     }
     const record = state.active[issue.key]
-    const due = record.lastAlertAt === null || now - record.lastAlertAt >= options.cooldownMs
+    const retryReady = record.retryAfterAt === undefined || now >= record.retryAfterAt
+    const due = (record.lastAlertAt === null || now - record.lastAlertAt >= options.cooldownMs) && retryReady
     if (due && !trackOnly) {
       record.lastAlertAt = now
+      record.deliveryFailures = 0
+      delete record.retryAfterAt
       state.lastAlertAt = now
       toAlert.push(issue)
       transitions.push({ at: now, type: "alert", key: issue.key, severity: issue.severity, id: issue.id, name: issue.name, message: issue.message })
@@ -446,7 +479,6 @@ export function reconcile(prev: SentinelState | undefined, issues: Issue[], now:
       // Keep lastAlertAt null so the next delivering sweep alerts; no history alert entry for track-only.
     } else {
       suppressed += 1
-      transitions.push({ at: now, type: "suppressed", key: issue.key, severity: issue.severity, id: issue.id, name: issue.name })
     }
   }
   const recovered: Issue[] = []
@@ -463,6 +495,55 @@ export function reconcile(prev: SentinelState | undefined, issues: Issue[], now:
     if (state.history.length > options.maxHistory) state.history = state.history.slice(-options.maxHistory)
   }
   return { state, toAlert, recovered, suppressed, transitions }
+}
+
+/**
+ * Roll back a delivering sweep whose alert prompt failed: restore the previous alert timestamps and
+ * active records, replace `alert` transitions with `alert-failed`, and schedule a retry with exponential
+ * backoff (base = intervalMs, capped at cooldownMs). Returns the state to persist and the log transitions.
+ */
+export function revertDeliveryFailure(
+  prev: SentinelState | undefined,
+  rec: ReconcileResult,
+  now: number,
+  options: Options,
+  reason: string,
+): { state: SentinelState; transitions: HistoryEntry[] } {
+  const next: SentinelState = {
+    ...rec.state,
+    active: Object.fromEntries(Object.entries(rec.state.active).map(([key, record]) => [key, { ...record }])),
+  }
+  const prevActive = prev?.active ?? {}
+  const failedKeys = new Set(rec.toAlert.map((issue) => issue.key))
+  const recoveredKeys = new Set(rec.recovered.map((issue) => issue.key))
+  const base = Math.max(1000, options.intervalMs)
+  const cap = options.cooldownMs > 0 ? options.cooldownMs : 60000
+  for (const issue of rec.toAlert) {
+    const record = next.active[issue.key]
+    if (!record) continue
+    const before = prevActive[issue.key]
+    record.lastAlertAt = before ? before.lastAlertAt : null
+    const failures = (before?.deliveryFailures ?? 0) + 1
+    record.deliveryFailures = failures
+    record.retryAfterAt = now + Math.min(cap, base * 2 ** Math.min(failures - 1, 20))
+  }
+  for (const issue of rec.recovered) {
+    const before = prevActive[issue.key]
+    if (before) next.active[issue.key] = { ...before }
+  }
+  next.lastAlertAt = prev?.lastAlertAt
+  const transitions: HistoryEntry[] = rec.transitions.filter((entry) => {
+    if (entry.type === "alert" && failedKeys.has(entry.key)) return false
+    if (entry.type === "recovered" && recoveredKeys.has(entry.key)) return false
+    return true
+  })
+  for (const issue of rec.toAlert) {
+    transitions.push({ at: now, type: "alert-failed", key: issue.key, severity: issue.severity, id: issue.id, name: issue.name, message: `alert delivery failed (${reason})` })
+  }
+  const baseHistory = Array.isArray(prev?.history) ? prev!.history : []
+  next.history = [...baseHistory, ...transitions]
+  if (next.history.length > options.maxHistory) next.history = next.history.slice(-options.maxHistory)
+  return { state: next, transitions }
 }
 
 export function formatAlert(issues: Issue[], recovered: Issue[], now: number, tz: string): string {
@@ -497,7 +578,8 @@ export function formatStatus(summary: SweepSummary, options: Options, state: Sen
 }
 
 export function formatHistory(entries: HistoryEntry[], limit: number): string {
-  const slice = entries.slice(-Math.max(0, limit))
+  const valid = (Array.isArray(entries) ? entries : []).filter((e) => e && typeof e === "object" && typeof e.at === "number" && typeof e.type === "string" && typeof e.key === "string")
+  const slice = valid.slice(-Math.max(0, limit))
   if (slice.length === 0) return "history empty"
   return slice.map((e) => `${new Date(e.at).toISOString()} ${e.type} ${e.key}${e.message ? ` ${e.message}` : ""}`).join("\n")
 }
