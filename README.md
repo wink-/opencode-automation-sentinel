@@ -1,24 +1,86 @@
 # opencode-automation-sentinel
 
-OpenCode V2 automation health, heartbeat and expected-artifact sentinel plugin
+OpenCode V2 server plugin that acts as a small **automation control room**: checks scheduled automation health, verifies expected artifacts/heartbeats, dedupes and cooldowns alerts, keeps an incident history, and can schedule a one-shot follow-up check.
 
-## Layout
+Tested against OpenCode 2.6.7 V2 plugin contracts.
 
-- `src/` — implementation
-- `scripts/lab.sh` — bring up a disposable local environment
-- `scripts/test.sh` — automated tests
-- `eval/evaluate.sh` — evaluation entry point; logs go in `eval/results/`
-- `deploy/manifest.yaml` — target definitions and health checks (no secrets)
-- `docs/` — OKF v0.3 documentation bundle
-- `PROJECT.md` — charter, victory criteria, stage, and evaluation plan
+## What it does
 
-## Quick start
+- **Automation health sweep** via `ctx.experimental.automation.list()`: flags `failed` runs, `late`/`skipped` outcomes, and `active` automations that are overdue past `graceMs` while not running. Optional `expectedAutomations` (IDs or exact names) flags missing or non-active expected automations.
+- **Expected-artifact watches**: each watch checks a file for existence, regular file, optional `minBytes`, optional `maxAgeMs` freshness (mtime), and optional JSON dotted field equality. `equals` supports `${today}` resolved in the configured IANA timezone (default `America/New_York`).
+- **Dedupe + cooldown + history**: issues have stable keys; new issues alert once, repeats are suppressed until `cooldownMs` (default 6h), recovery is reported once, and transitions are persisted in plugin storage (`automation-sentinel.state`) and optionally appended to a JSONL `logFile`. State/history contain reason/message fields only — no commands, prompts, credentials or raw file contents.
+- **Delivery**: when `alertSessionID` is set, `notify` is true and `dryRun` is false, a periodic sweep (every `intervalMs`, default 60s) or `automation_sentinel_check` with `notify: true` sends one concise prompt to that session via `ctx.session.prompt`. Delivery failures are logged as `alert_failed reason=prompt_failed`; there is no automatic retry storm.
+- **Tools**:
+  - `automation_sentinel_status` — read-only text/JSON status of automations, watches, active issues and history summary.
+  - `automation_sentinel_check` — run one sweep, persist state/history; `notify: true` delivers an alert if due.
+  - `automation_sentinel_watch` — list/add/remove persisted watches (validated, paths absolute or `~/...`).
+  - `automation_sentinel_history` — recent transitions (text/JSON, capped).
+  - `automation_sentinel_followup` — requires `confirm:true` and `alertSessionID`; creates a one-shot at-trigger prompt automation via `ctx.experimental.automation.create` to check the sentinel's current issues after `delayMinutes` (default 10, max 1440). Never edits other automations.
 
-```bash
-./scripts/lab.sh
-~/lab/bin/lab eval opencode-automation-sentinel
+Known API limits (2.6.7): `ctx.experimental.automation` exposes only `create`/`list`/`delete` (no update/pause/resume); `list()` is project/location-scoped as OpenCode returns it; follow-up creation fails cleanly if the target session is in another project or automations are disabled.
+
+## Configuration
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "./plugins/automation-sentinel",
+      "options": {
+        "intervalMs": 60000,
+        "graceMs": 300000,
+        "alertSessionID": "ses_example",
+        "notify": true,
+        "dryRun": false,
+        "cooldownMs": 21600000,
+        "tz": "America/New_York",
+        "expectedAutomations": ["Daily Paper"],
+        "watches": [
+          {
+            "id": "daily-paper",
+            "name": "Daily Paper latest",
+            "path": "/path/to/daily-paper/latest.json",
+            "maxAgeMs": 129600000,
+            "jsonField": "date",
+            "equals": "${today}"
+          }
+        ],
+        "logFile": "/path/to/automation-sentinel.jsonl"
+      }
+    }
+  ]
+}
 ```
 
-Lab rules live in [`~/AGENTS.md`](../../AGENTS.md). This project is built and
-evaluated on Oracle; it is deployed on `opencode-plugin` by its target owner, not
-from the lab.
+| Option | Meaning |
+| --- | --- |
+| `intervalMs` | Background sweep interval (default 60000; 0 disables the timer). |
+| `graceMs` | Tolerance after `nextDueAt` before an active automation is overdue (default 300000). |
+| `alertSessionID` | Session that receives alerts/follow-ups; no prompts are sent when unset. |
+| `notify`, `dryRun` | Global delivery switch and dry-run (state still tracks issues; no prompts sent in dry-run). |
+| `cooldownMs` | Suppress repeat alerts for the same issue key (default 21600000 = 6h). |
+| `tz` | IANA timezone for `${today}` (default `America/New_York`). |
+| `watches` | Initial watches `{id, name?, path, maxAgeMs?, minBytes?, jsonField?, equals?}`; runtime add/remove persists in storage. |
+| `expectedAutomations` | Automation IDs or exact names that must exist and be active. |
+| `maxHistory` | Cap on persisted transitions (default 100). |
+| `logFile` | Optional JSONL incident journal path. |
+| `log` | Optional logger function for tests/embedding. |
+
+Options are validated strictly; unknown/malformed options fail plugin setup.
+
+## Install and verify
+
+1. Copy `index.ts` and `logic.ts` into a plugin directory, e.g. `~/.config/opencode/plugins/automation-sentinel/`.
+2. Add the plugin entry to `opencode.json(c)` and reload. Confirm `GET /api/plugin?location[directory]=<dir>` lists `opencode.automation-sentinel` active.
+3. Call `automation_sentinel_status` (read-only); run `automation_sentinel_check` with `notify: false`; then use `notify: true` or the background timer when `alertSessionID` is configured.
+
+No system packages, network calls or secrets are used by the plugin. Watch files are read only for the configured checks; alert/log messages carry IDs, names, timestamps and reason codes, not file contents or action bodies.
+
+## Development
+
+```bash
+bun test          # 25 unit/wiring tests (mock context + temp files)
+bash eval/evaluate.sh
+```
+
+Source: `index.ts` (context wiring, sweep, storage, tools, timer), `logic.ts` (options, watch/automation checks, reconcile/cooldown, formatting), `logic.test.ts`, `index.test.ts`.

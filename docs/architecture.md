@@ -1,25 +1,39 @@
 ---
 type: System
 title: "opencode-automation-sentinel architecture"
-description: "Architecture overview for opencode-automation-sentinel."
-tags: [architecture]
+description: "Components, sweep flow, watch checks, reconciliation/cooldown, storage, tools and boundaries."
+tags: [architecture, opencode, plugin, automation]
 status: draft
 ---
 
 # Overview
 
-Describe the system's components, data flow, dependencies, and boundaries.
+`opencode-automation-sentinel` is an OpenCode V2 server plugin (`Plugin.define({ id: "opencode.automation-sentinel" })`). It combines an automation health sweep, expected-artifact watches, a dedupe/cooldown reconciler with persisted history, alert delivery to a configured session, and operational tools.
 
-# Components
+## Components
 
 | Component | Responsibility | Location |
 | --- | --- | --- |
-| | | |
+| Entry | Option validation, storage load/save, timer, sweeps, alert delivery, tools | `index.ts` |
+| Options/watch validation | Strict schemas, `~`/absolute path rules, valid IANA tz, watch consistency (`jsonField` requires `equals`) | `logic.ts` |
+| Automation evaluator | Status rows; failed, late/skipped, overdue (not running, past grace), expected missing/non-active issues | `logic.ts` |
+| Watch checker | Exists/file, minBytes, maxAgeMs freshness, JSON dotted field vs expected (`${today}` in tz) | `logic.ts` |
+| Reconciler | Stable issue keys, active records, alert cooldown, suppression count, recovery list, history cap; `trackOnly` leaves alerts unsent for read-only/dry-run | `logic.ts` |
+| Formatting | Alert prompt text, status text, history listing; no raw file/action content | `logic.ts` |
+| Tools | status/check/watch/history/followup via `ctx.tool.transform` | `index.ts` |
 
-# Interfaces and data flow
+## Sweep flow
 
-Describe inputs, outputs, storage, and external services.
+1. Timer (`intervalMs`) or tools call `runSweep({notify, persist, source})` with a re-entrancy latch.
+2. `ctx.experimental.automation.list()` (project/location-scoped; failure becomes a `sentinel:automation-list` issue) feeds `evaluateAutomations`.
+3. Each watch reads `stat` (+ JSON when configured) and `checkWatch` returns a status and optional issue.
+4. `reconcile` computes new/repeat/recovered transitions using `cooldownMs`; persistence writes `automation-sentinel.state` in `ctx.storage` and appends transitions to optional `logFile` JSONL.
+5. If delivery is enabled (`notify` + not `dryRun` + `alertSessionID`) and there are due alerts or recoveries, one concise prompt goes to `ctx.session.prompt`. Failure logs `alert_failed reason=prompt_failed`; no retry storm.
+6. Tools: `status` (read-only), `check` (persist; optional notify), `watch` (persisted runtime watches), `history`, `followup` (creates one-shot at-trigger automation via `ctx.experimental.automation.create`, requires `confirm:true` + `alertSessionID`).
 
-# Open questions
+## Boundaries
 
-- Add unresolved design questions and link to decision records when answered.
+- Automation API is create/list/delete only in 2.6.7: the plugin cannot pause/resume/update existing automations; follow-ups create new one-shot prompt automations only.
+- `list()` returns what OpenCode gives for the location/project; cross-project automations may not be visible.
+- Messages and logs use IDs/names/timestamps/reason codes only; never raw file contents, prompts, commands, secrets or session IDs in logs.
+- State is JSON in plugin storage; corrupt/missing state resets safely.

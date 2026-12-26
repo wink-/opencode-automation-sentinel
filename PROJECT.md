@@ -1,43 +1,48 @@
 ---
 type: Project
 title: "opencode-automation-sentinel"
-description: "OpenCode V2 automation health, heartbeat and expected-artifact sentinel plugin"
-tags: [project]
+description: "OpenCode V2 automation control-room plugin: health/overdue detection, expected-artifact watches, deduped cooldown alerts, incident history and one-shot follow-up checks"
+tags: [project, opencode, plugin, automation, observability]
 x-lab-owner: "Oracle"
-x-lab-stage: idea
+x-lab-stage: lab
 x-lab-target: "opencode-plugin"
-x-lab-victory: "Describe what must be true to call this project conquered"
+x-lab-victory: "An OpenCode V2 plugin that watches automations and expected artifacts, reports issues with deduped cooldown alerts and durable history, and exposes status/check/watch/history/followup tools, verified by tests and isolated-server load"
 x-lab-created: "2026-12-26T14:53:56Z"
-x-lab-updated: "2026-12-26T14:53:56Z"
+x-lab-updated: "2026-12-26T15:45:00Z"
 ---
 
 # opencode-automation-sentinel
 
-OpenCode V2 automation health, heartbeat and expected-artifact sentinel plugin
+Automation health, heartbeat/artifact watch and incident control-room plugin for OpenCode.
 
 ## Purpose
 
-Why this project exists and who it serves.
+Catch silent scheduled-work failures before they compound: overdue or failed automations, missing/stale/mismatched artifacts, missing expected schedules; dedupe alerts; record what happened; and let an operator schedule a one-shot follow-up check.
 
 ## Scope
 
-What is in scope for the laboratory build.
+- Automation sweep from `ctx.experimental.automation.list()`, expected automation presence/status checks.
+- Watch checks: exists/file/size/freshness/JSON dotted field with `${today}` in timezone.
+- Reconcile with cooldown, recovery, persisted state/history, optional JSONL log, alert prompt delivery, timer sweep.
+- Tools: status, check, watch add/list/remove, history, followup (one-shot automation create with confirm).
+- Tests and docs; no edits to other automations, no secrets/network/system installs.
 
 ## Victory criteria
 
-Concrete, verifiable outcomes that mean this project is ready to promote and
-deploy. Link to the evidence that proves them.
+- `bun test` (25 tests) and `eval/evaluate.sh` pass; plugin loads in OpenCode 2.6.7 isolated server and registers its tools.
+- Issues are detected, deduped/cooldown'd, recovered and persisted; dry-run/no-alert-session never prompt; followup validates and creates one-shot automation when permitted.
+- Docs state the 2.6.7 automation API limits and scoping.
 
 ## Non-goals
 
-What this project deliberately does not do.
+- Running or editing existing automations, pause/resume/update (not exposed in 2.6.7), external monitoring daemons, or storing raw command/prompt content.
 
 ## Evaluation plan
 
-- Objective checks: what `eval/evaluate.sh` runs.
-- Judgment rubric: what `eval/criteria.md` scores.
-- Promotion target and deploy owner: `opencode-plugin`.
+- Objective: `bash scripts/test.sh` (`bun test`, 25 tests), `bash eval/evaluate.sh` (tests + OKF validation when lab CLI present), isolated 2.6.7 server load.
+- Judgment: `eval/criteria.md`.
+- Promotion target: `opencode-plugin`; manual install in a host's OpenCode config, requires approval.
 
 ## Stage history
 
-Record stage changes, releases, and deployment outcomes here.
+- 2026-12-26: Chartered and built expanded control-room version (health + watches + dedupe/history + follow-up); stage `lab`.
