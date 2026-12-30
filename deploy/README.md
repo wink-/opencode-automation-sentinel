@@ -45,4 +45,4 @@ migration to undo. Before installing, keep a copy of the previous plugin directo
 and `opencode.json(c)`. To roll back, remove the plugin directory and its config
 entry (or restore the config backup) and let OpenCode reload; verify the plugin no
 longer appears in `GET /api/plugin` and that the previous config is in effect.
-Plugin storage keys (`automation-sentinel.state`, `automation-sentinel.watches`) and the optional `logFile` remain on disk; any automations created by `automation_sentinel_followup` must be deleted separately (the plugin does not delete them on rollback).
+Plugin storage keys (`automation-sentinel.state`, `automation-sentinel.watches`) and the optional `logFile` remain on disk. Before removing the plugin, delete follow-ups it created with `automation_sentinel_followup` (`action: "prune"` for finished ones, `action: "cancel"` with an `id` from `action: "list"`; both need `confirm:true`). Follow-ups created before tracking, or left after rollback, must be deleted manually.

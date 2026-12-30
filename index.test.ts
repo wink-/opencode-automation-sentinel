@@ -19,6 +19,8 @@ type LoadOpts = {
   watches?: any[]
   logFile?: string
   createFails?: boolean
+  deleteFails?: boolean
+  deleteUnavailable?: boolean
   listFails?: boolean
   promptFails?: boolean
   listDelayMs?: number
@@ -33,22 +35,30 @@ async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {
   const storage = new Map<string, any>()
   const storageSets: Array<{ key: string; value: any }> = []
   const created: any[] = []
+  const deleted: string[] = []
   if (opts.state !== undefined) storage.set("automation-sentinel.state", opts.state)
   if (opts.watches !== undefined) storage.set("automation-sentinel.watches", opts.watches)
-  let automations = opts.automations ?? []
+  let automations: any[] = opts.automations ?? []
   let promptFails = opts.promptFails === true
   const options: Record<string, unknown> = { intervalMs: 0, log: (line: string) => lines.push(line), ...rawOptions }
   if (opts.alertSessionID !== undefined) options.alertSessionID = opts.alertSessionID
   if (opts.logFile !== undefined) options.logFile = opts.logFile
+  const automationApi: any = {
+    async list() { if (opts.listDelayMs) await new Promise((resolve) => setTimeout(resolve, opts.listDelayMs)); if (opts.listFails) throw new Error("list down"); return automations },
+    // Like OpenCode: a created one-shot is active until it fires, then stays as a done row with no next due time.
+    async create(input: any) {
+      if (opts.createFails) throw new Error("create rejected")
+      created.push(input)
+      const record = { id: `aut_new_${created.length}`, name: input.name, status: "active", trigger: input.trigger, action: input.action, nextDueAt: Date.parse(input.trigger.at), runCount: 0 }
+      automations.push(record)
+      return { ...record, ...input }
+    },
+  }
+  if (!opts.deleteUnavailable) automationApi.delete = async (input: any) => { if (opts.deleteFails) throw new Error("delete rejected"); deleted.push(input.automationID); automations = automations.filter((a) => a.id !== input.automationID) }
   const ctx: any = {
     options,
     location: { directory: dir },
-    experimental: {
-      automation: {
-        async list() { if (opts.listDelayMs) await new Promise((resolve) => setTimeout(resolve, opts.listDelayMs)); if (opts.listFails) throw new Error("list down"); return automations },
-        async create(input: any) { if (opts.createFails) throw new Error("create rejected"); created.push(input); return { id: "aut_new_1", nextDueAt: Date.parse(input.trigger.at), ...input } },
-      },
-    },
+    experimental: { automation: automationApi },
     session: { async prompt(input: any) { prompts.push(input); if (promptFails) throw new Error("prompt failed"); return { id: "msg_1" } } },
     storage: {
       async get(key: string) { return storage.get(key) },
@@ -58,7 +68,7 @@ async function load(rawOptions: Record<string, unknown> = {}, opts: LoadOpts = {
   }
   const cleanup = await plugin.setup(ctx)
   const run = (name: string, input: any = {}) => tools[name].execute(input, { sessionID: "ses_test", agent: "build", messageID: "msg_x", id: "call_x", signal: new AbortController().signal })
-  return { ctx, tools, lines, prompts, storage, storageSets, created, dir, run, cleanup, setAutomations: (a: any[]) => { automations = a }, setPromptFails: (v: boolean) => { promptFails = v }, opts: options }
+  return { ctx, tools, lines, prompts, storage, storageSets, created, deleted, dir, run, cleanup, setAutomations: (a: any[]) => { automations = a }, setPromptFails: (v: boolean) => { promptFails = v }, opts: options }
 }
 
 describe("setup and wiring", () => {
@@ -332,5 +342,150 @@ describe("follow-up tool", () => {
     const f = await load({ alertSessionID: "ses_alert" }, { createFails: true })
     const res = await f.run("automation_sentinel_followup", { confirm: true })
     expect(res.content).toContain("follow-up failed")
+    expect(f.storage.get("automation-sentinel.state")).toBeUndefined()
+  })
+})
+
+describe("follow-up lifecycle (list / cancel / prune)", () => {
+  const fired = (f: any) => f.setAutomations(f.created.map((c, i) => ({ id: `aut_new_${i + 1}`, name: c.name, status: "done", trigger: c.trigger, action: c.action, lastOutcome: "fired" })))
+
+  test("scheduled follow-ups are tracked and listed with their live state", async () => {
+    const f = await load({ alertSessionID: "ses_alert" })
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 5, note: "private note" })
+    const tracked = f.storage.get("automation-sentinel.state").followups
+    expect(tracked.map((t: any) => t.id)).toEqual(["aut_new_1", "aut_new_2"])
+    expect(tracked[0].name.startsWith("Sentinel follow-up ")).toBe(true)
+    expect(JSON.stringify(tracked)).not.toContain("private note")
+    expect(f.lines.some((l) => l.includes("private note"))).toBe(false)
+    const list = await f.run("automation_sentinel_followup", { action: "list" })
+    expect(list.content).toContain("followup aut_new_1 state=pending")
+    expect(list.content).toContain("followup aut_new_2 state=pending")
+    const status = await f.run("automation_sentinel_status", {})
+    expect(status.content).toContain("followups tracked=2 pending=2 overdue=0 done=0")
+    fired(f)
+    const after = await f.run("automation_sentinel_followup", { action: "list" })
+    expect(after.content).toContain("followup aut_new_1 state=done")
+    expect(after.content).toContain("lastOutcome=fired")
+    const statusJson = JSON.parse((await f.run("automation_sentinel_status", { format: "json" })).content)
+    expect(statusJson.followups.map((x: any) => x.state)).toEqual(["done", "done"])
+  })
+
+  test("prune needs confirm, deletes only finished follow-ups and forgets their tracking", async () => {
+    const f = await load({ alertSessionID: "ses_alert" })
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 5 })
+    expect((await f.run("automation_sentinel_followup", { action: "prune" })).content).toContain("confirm:true is required")
+    expect(f.deleted).toEqual([])
+    const nothing = await f.run("automation_sentinel_followup", { action: "prune", confirm: true })
+    expect(nothing.content).toContain("no finished follow-ups")
+    f.setAutomations([{ id: "aut_new_1", name: f.created[0].name, status: "active", trigger: f.created[0].trigger, action: f.created[0].action }, { id: "aut_new_2", name: f.created[1].name, status: "done", trigger: f.created[1].trigger, action: f.created[1].action, lastOutcome: "fired" }])
+    const pruned = await f.run("automation_sentinel_followup", { action: "prune", confirm: true })
+    expect(pruned.content).toContain("cancelled aut_new_2 (was done)")
+    expect(pruned.content).not.toContain("cancelled aut_new_1")
+    expect(f.deleted).toEqual(["aut_new_2"])
+    expect(f.storage.get("automation-sentinel.state").followups.map((t: any) => t.id)).toEqual(["aut_new_1"])
+  })
+
+  test("cancel refuses untracked or foreign ids, deletes a tracked pending follow-up, and forgets a missing one", async () => {
+    const f = await load({ alertSessionID: "ses_alert" }, { automations: [{ id: "aut_other", name: "Sentinel follow-up 2026-01-01 00:00Z", status: "done", trigger: { type: "at", at: "2026-01-01T00:00:00Z" }, action: { type: "prompt" } }] })
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    expect((await f.run("automation_sentinel_followup", { action: "cancel", id: "aut_new_1" })).content).toContain("confirm:true is required")
+    const unrelated = await f.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_other" })
+    expect(unrelated.content).toContain("never deletes other automations")
+    expect((await f.run("automation_sentinel_followup", { action: "cancel", confirm: true })).content).toContain("id is required")
+    // Same id, but the live record is no longer the at-trigger prompt we created: never deleted.
+    f.setAutomations([{ id: "aut_new_1", name: "Renamed by hand", status: "active", trigger: { type: "cron", cron: "0 9 * * *" }, action: { type: "shell", command: "x" } }])
+    const foreign = await f.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_1" })
+    expect(foreign.content).toContain("no longer matches the tracked follow-up")
+    expect(f.deleted).toEqual([])
+    // Missing from the list: only the tracking is dropped.
+    f.setAutomations([])
+    const missing = await f.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_1" })
+    expect(missing.content).toContain("forgotten aut_new_1")
+    expect(f.deleted).toEqual([])
+    expect(f.storage.get("automation-sentinel.state").followups).toBeUndefined()
+    // A tracked pending follow-up is cancelled through automation.delete({automationID}).
+    await f.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    const cancelled = await f.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_2" })
+    expect(cancelled.content).toContain("cancelled aut_new_2 (was pending)")
+    expect(f.deleted).toEqual(["aut_new_2"])
+    expect(f.lines.some((l) => l === "followup_deleted id=aut_new_2")).toBe(true)
+  })
+
+  test("delete failures and an unavailable delete API are reported without losing tracking; a failed list deletes nothing", async () => {
+    const a = await load({ alertSessionID: "ses_alert" }, { deleteFails: true })
+    await a.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    expect((await a.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_1" })).content).toContain("failed aut_new_1: automation.delete rejected")
+    expect(a.storage.get("automation-sentinel.state").followups).toHaveLength(1)
+    const b = await load({ alertSessionID: "ses_alert" }, { deleteUnavailable: true })
+    await b.run("automation_sentinel_followup", { confirm: true, delayMinutes: 30 })
+    expect((await b.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_1" })).content).toContain("delete API is unavailable")
+    expect((await b.run("automation_sentinel_followup", { action: "list" })).content).toContain("state=pending")
+    const c = await load({ alertSessionID: "ses_alert" }, { listFails: true })
+    await c.run("automation_sentinel_followup", { confirm: true })
+    expect((await c.run("automation_sentinel_followup", { action: "prune", confirm: true })).content).toContain("nothing was deleted")
+    expect((await c.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "aut_new_1" })).content).toContain("nothing was deleted")
+    expect((await c.run("automation_sentinel_followup", { action: "list" })).content).toContain("automation list is unavailable")
+    expect(c.deleted).toEqual([])
+    expect(c.storage.get("automation-sentinel.state").followups).toHaveLength(1)
+  })
+
+  test("a persisting sweep forgets tracked follow-ups whose automation is gone, but never when the list fails", async () => {
+    const tracked = { version: 1, active: {}, history: [], followups: [{ id: "aut_gone", name: "Sentinel follow-up old", sessionID: "ses_alert", createdAt: 1, dueAt: 2 }] }
+    const f = await load({}, { state: tracked })
+    await f.run("automation_sentinel_check", {})
+    expect(f.storage.get("automation-sentinel.state").followups).toBeUndefined()
+    expect(f.lines.some((l) => l === "followups_forgotten count=1")).toBe(true)
+    const g = await load({}, { state: tracked, listFails: true })
+    await g.run("automation_sentinel_check", {})
+    expect(g.storage.get("automation-sentinel.state").followups).toEqual(tracked.followups)
+    // A read-only status sweep never rewrites state.
+    const h = await load({}, { state: tracked })
+    await h.run("automation_sentinel_status", {})
+    expect(h.storageSets).toEqual([])
+    // Corrupted tracking entries are dropped on load.
+    const i = await load({}, { state: { ...tracked, followups: [null, { id: "ok", name: "n", sessionID: "s", createdAt: 1, dueAt: 2 }, { id: "ok", name: "dup", sessionID: "s", createdAt: 1, dueAt: 2 }, { id: 5 }] } })
+    expect((await i.run("automation_sentinel_followup", { action: "list" })).content).toContain("followup ok state=missing")
+    expect((await i.run("automation_sentinel_followup", { action: "cancel", confirm: true, id: "ok" })).content).toContain("forgotten ok: its automation no longer exists")
+  })
+})
+
+describe("control-room status and journal", () => {
+  test("status text and json show sweep freshness, timer, delivery state and follow-ups", async () => {
+    const f = await load({ alertSessionID: "ses_alert", intervalMs: 60000 }, { automations: [{ id: "a1", name: "Paper", status: "active", nextDueAt: Date.now() - 600000, lastOutcome: "failed" }] })
+    const text = await f.run("automation_sentinel_status", {})
+    expect(text.content).toContain("sweep lastPersisted=- timer=intervalMs=60000 next=")
+    expect(text.content).toContain("delivery mode=on lastAlertAt=- pendingAlerts=0 backoff=0 nextRetry=- recoveryRetry=-")
+    await f.run("automation_sentinel_check", { notify: true })
+    const after = await f.run("automation_sentinel_status", {})
+    expect(after.content).toMatch(/sweep lastPersisted=\d{4}-\d{2}-\d{2}T.*\(\d+s ago\) timer=intervalMs=60000 next=/)
+    expect(after.content).toContain("delivery mode=on lastAlertAt=20")
+    expect(after.content).toContain("pendingAlerts=0 backoff=0")
+    const json = JSON.parse((await f.run("automation_sentinel_status", { format: "json" })).content)
+    expect(typeof json.state.lastSweepAt).toBe("number")
+    expect(typeof json.timer.nextSweepAt).toBe("number")
+    expect(json.followups).toEqual([])
+    // Pending (never delivered) and backoff counts come from the sanitized state.
+    const pending = await load({}, { state: { version: 1, active: { "watch:a:stale": { kind: "watch", severity: "warn", id: "a", name: "a", message: "m", firstSeenAt: 1, lastSeenAt: 2, lastAlertAt: null }, "watch:b:stale": { kind: "watch", severity: "warn", id: "b", name: "b", message: "m", firstSeenAt: 1, lastSeenAt: 2, lastAlertAt: 1, retryAfterAt: 9999999999999 } }, history: [], recoveryRetryAt: 9999999999999 } })
+    const p = await pending.run("automation_sentinel_status", {})
+    expect(p.content).toContain("delivery mode=off lastAlertAt=- pendingAlerts=1 backoff=1 nextRetry=2286-11-20T17:46:39.999Z recoveryRetry=2286-11-20T17:46:39.999Z")
+  })
+  test("a burst of transitions is journaled line by line with rotation instead of being dropped", async () => {
+    const dir = tempDir()
+    const logFile = join(dir, "sentinel.jsonl")
+    const watches = Array.from({ length: 6 }, (_, i) => ({ id: `w${i}`, path: join(dir, `missing-${i}.json`) }))
+    const f = await load({ logFile, maxLogBytes: 500, watches })
+    await f.run("automation_sentinel_check", {})
+    expect(f.lines).not.toContain("log_file_entry_too_large")
+    expect(f.lines).toContain("log_file_rotated")
+    const current = readFileSync(logFile, "utf-8").trim().split("\n").map((l) => JSON.parse(l))
+    const rotated = readFileSync(`${logFile}.1`, "utf-8").trim().split("\n").map((l) => JSON.parse(l))
+    expect(current.length + rotated.length).toBe(6)
+    expect(readFileSync(logFile).length).toBeLessThanOrEqual(500)
+    expect(readFileSync(`${logFile}.1`).length).toBeLessThanOrEqual(500)
+    expect([...rotated, ...current].every((e) => e.type === "issue" && /^watch:w\d:missing$/.test(e.key))).toBe(true)
+    // The JSONL journal carries reason fields only, never paths.
+    expect(readFileSync(logFile, "utf-8")).not.toContain(dir)
   })
 })

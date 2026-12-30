@@ -14,4 +14,4 @@ targets:
     requires_approval: true
 rollback:
   method: remove_config_entry
-  notes: "Remove the plugin directory and its opencode.json(c) entry (config reloads live without restart), or restore the previous config backup. Plugin storage keys and optional logFile remain; any automations created by automation_sentinel_followup must be deleted separately (the plugin does not delete them on rollback)."
+  notes: "Remove the plugin directory and its opencode.json(c) entry (config reloads live without restart), or restore the previous config backup. Plugin storage keys and optional logFile remain. Before rolling back, run automation_sentinel_followup with action prune (confirm:true) to delete finished follow-ups it tracked, and action cancel for pending ones; follow-ups created before tracking, or after rollback, must be deleted manually."

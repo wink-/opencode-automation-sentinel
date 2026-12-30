@@ -115,6 +115,28 @@ export type HistoryEntry = {
   message?: string
 }
 
+/** A one-shot follow-up automation this plugin created, so only those can ever be cancelled or pruned. */
+export type FollowupRecord = {
+  id: string
+  name: string
+  sessionID: string
+  createdAt: number
+  dueAt: number
+}
+
+export type FollowupState = "pending" | "overdue" | "done" | "paused" | "missing" | "foreign"
+
+export type FollowupStatus = {
+  id: string
+  name: string
+  sessionID: string
+  createdAt: number
+  dueAt: number
+  state: FollowupState
+  status?: string
+  lastOutcome?: string
+}
+
 export type SentinelState = {
   version: 1
   active: Record<string, AlertRecord>
@@ -123,6 +145,7 @@ export type SentinelState = {
   lastAlertAt?: number
   recoveryFailures?: number
   recoveryRetryAt?: number
+  followups?: FollowupRecord[]
 }
 
 export type ReconcileResult = {
@@ -413,6 +436,12 @@ export function evaluateAutomations(automations: AutomationLike[], options: Opti
       issues.push({ key: `automation:${id}:failed`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) last run failed${typeof item.lastRunAt === "number" ? ` at ${new Date(item.lastRunAt).toISOString()}` : ""}` })
     } else if (item.lastOutcome === "late" || item.lastOutcome === "skipped") {
       issues.push({ key: `automation:${id}:${item.lastOutcome}`, kind: "automation", severity: "warn", id, name, message: `automation "${name}" (${id}) last run was ${item.lastOutcome}` })
+    } else if (item.lastOutcome === "disabled") {
+      // OpenCode keeps the due time and retries hourly, so the run is not happening at all until automations are re-enabled.
+      issues.push({ key: `automation:${id}:disabled`, kind: "automation", severity: "error", id, name, message: `automation "${name}" (${id}) did not run: automations are disabled for its directory` })
+    } else if (item.lastOutcome === "expired") {
+      // A due slot dropped for good because the automation expired before it could run.
+      issues.push({ key: `automation:${id}:expired`, kind: "automation", severity: "warn", id, name, message: `automation "${name}" (${id}) last run was expired (a due run was dropped after its expiry)` })
     }
     if (status === "active" && !running && typeof item.nextDueAt === "number" && item.nextDueAt + options.graceMs < now) {
       const overdueMin = Math.round((now - item.nextDueAt) / 60000)
@@ -432,6 +461,50 @@ export function evaluateAutomations(automations: AutomationLike[], options: Opti
 
 export function emptyState(): SentinelState {
   return { version: 1, active: {}, history: [] }
+}
+
+/** Bounded follow-up tracking: the oldest records are dropped first. */
+export const MAX_TRACKED_FOLLOWUPS = 200
+
+/**
+ * Compare tracked follow-ups with the live automation list. `foreign` marks an id whose live record no longer
+ * looks like the follow-up we created (name, at-trigger, prompt action); those are never deleted by this plugin.
+ */
+export function classifyFollowups(tracked: FollowupRecord[], automations: AutomationLike[], now: number, graceMs: number): FollowupStatus[] {
+  const byId = new Map<string, AutomationLike>()
+  for (const item of automations) if (typeof item.id === "string" && item.id) byId.set(item.id, item)
+  return tracked.map((record) => {
+    const base = { id: record.id, name: record.name, sessionID: record.sessionID, createdAt: record.createdAt, dueAt: record.dueAt }
+    const live = byId.get(record.id)
+    if (!live) return { ...base, state: "missing" }
+    const action = live.action as { type?: unknown } | undefined
+    const ours = live.name === record.name && live.trigger?.type === "at" && action?.type === "prompt"
+    if (!ours) return { ...base, state: "foreign", status: typeof live.status === "string" ? live.status : undefined }
+    const status = typeof live.status === "string" ? live.status : "unknown"
+    const lastOutcome = typeof live.lastOutcome === "string" ? live.lastOutcome : undefined
+    let state: FollowupState = "pending"
+    if (status === "done") state = "done"
+    else if (status !== "active") state = "paused"
+    else if (record.dueAt + graceMs < now) state = "overdue"
+    return { ...base, state, status, lastOutcome }
+  })
+}
+
+/** Follow-ups safe to delete or forget: finished ones and records whose automation is already gone. */
+export function prunableFollowups(statuses: FollowupStatus[]): FollowupStatus[] {
+  return statuses.filter((s) => s.state === "done" || s.state === "missing")
+}
+
+export function sanitizeFollowups(raw: unknown): FollowupRecord[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: FollowupRecord[] = []
+  for (const item of raw) {
+    if (!isObject(item) || typeof item.id !== "string" || !item.id || typeof item.name !== "string" || typeof item.sessionID !== "string") continue
+    if (!finite(item.createdAt) || !finite(item.dueAt)) continue
+    if (out.some((f) => f.id === item.id)) continue
+    out.push({ id: item.id, name: item.name, sessionID: item.sessionID, createdAt: item.createdAt, dueAt: item.dueAt })
+  }
+  return out.length > 0 ? out : undefined
 }
 
 export function reconcile(prev: SentinelState | undefined, issues: Issue[], now: number, options: Options, trackOnly: boolean): ReconcileResult {
@@ -573,7 +646,13 @@ export function formatAlert(issues: Issue[], recovered: Issue[], now: number, tz
   return lines.join("\n")
 }
 
-export function formatStatus(summary: SweepSummary, options: Options, state: SentinelState | undefined): string {
+/** Live (non-persisted) context for the status view: when the timer next fires and the follow-up overview. */
+export type StatusRuntime = { nextSweepAt?: number; followups?: FollowupStatus[] }
+
+const isoOr = (at: number | undefined) => (typeof at === "number" && Number.isFinite(at) ? new Date(at).toISOString() : "-")
+const ago = (now: number, at: number) => `${Math.max(0, Math.round((now - at) / 1000))}s ago`
+
+export function formatStatus(summary: SweepSummary, options: Options, state: SentinelState | undefined, runtime: StatusRuntime = {}): string {
   const bySeverity = (sev: Severity) => summary.issues.filter((i) => i.severity === sev).length
   const lines = [
     `automation-sentinel at=${new Date(summary.at).toISOString()} tz=${options.tz} issues=${summary.issues.length} errors=${bySeverity("error")} warnings=${bySeverity("warn")} recovered=${summary.recovered.length} suppressed=${summary.suppressed} delivered=${summary.delivered}${summary.deliveryError ? ` deliveryError=${summary.deliveryError}` : ""}`,
@@ -588,7 +667,21 @@ export function formatStatus(summary: SweepSummary, options: Options, state: Sen
   for (const w of summary.watches) {
     lines.push(`watch ${w.id} name=${JSON.stringify(w.name)} status=${w.status}${w.reason ? ` reason=${JSON.stringify(w.reason)}` : ""}${w.size !== undefined ? ` size=${w.size}` : ""}${w.mtimeMs !== undefined ? ` mtime=${new Date(w.mtimeMs).toISOString()}` : ""}`)
   }
-  if (state?.history?.length) lines.push(`historyEntries=${state.history.length} lastAlertAt=${state.lastAlertAt ? new Date(state.lastAlertAt).toISOString() : "-"}`)
+  if (state?.history?.length) lines.push(`historyEntries=${state.history.length} lastAlertAt=${isoOr(state.lastAlertAt)}`)
+  // Control-room context: how fresh the persisted view is, when the timer next fires, and whether alerts are
+  // waiting on a delivery retry rather than a cooldown.
+  const active = Object.values(state?.active ?? {})
+  const pending = active.filter((r) => r.lastAlertAt === null).length
+  const backoff = active.filter((r) => typeof r.retryAfterAt === "number").length
+  const nextRetry = active.map((r) => r.retryAfterAt).filter((v): v is number => typeof v === "number").sort((a, b) => a - b)[0]
+  const timer = options.intervalMs > 0 ? `intervalMs=${options.intervalMs} next=${isoOr(runtime.nextSweepAt)}` : "off"
+  lines.push(`sweep lastPersisted=${typeof state?.lastSweepAt === "number" ? `${new Date(state.lastSweepAt).toISOString()} (${ago(summary.at, state.lastSweepAt)})` : "-"} timer=${timer}`)
+  lines.push(`delivery mode=${options.dryRun ? "dryRun" : options.notify && options.alertSessionID ? "on" : "off"} lastAlertAt=${isoOr(state?.lastAlertAt)} pendingAlerts=${pending} backoff=${backoff} nextRetry=${isoOr(nextRetry)} recoveryRetry=${isoOr(state?.recoveryRetryAt)}`)
+  if (runtime.followups) {
+    const count = (s: FollowupState) => runtime.followups!.filter((f) => f.state === s).length
+    lines.push(`followups tracked=${runtime.followups.length} pending=${count("pending")} overdue=${count("overdue")} done=${count("done")} paused=${count("paused")} missing=${count("missing")} foreign=${count("foreign")}`)
+    for (const f of runtime.followups) lines.push(`followup ${f.id} state=${f.state} due=${new Date(f.dueAt).toISOString()} status=${f.status ?? "-"}${f.lastOutcome ? ` lastOutcome=${f.lastOutcome}` : ""}`)
+  }
   return lines.join("\n")
 }
 
