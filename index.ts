@@ -5,17 +5,24 @@ import { homedir } from "node:os"
 import * as nodePath from "node:path"
 import {
   checkWatch,
+  classifyFollowups,
+  emptyState,
   evaluateAutomations,
   formatAlert,
   formatHistory,
   formatStatus,
+  MAX_TRACKED_FOLLOWUPS,
   parseAutomations,
+  prunableFollowups,
   reconcile,
   revertDeliveryFailure,
+  sanitizeFollowups,
   validateOptions,
   validateWatch,
   type AlertRecord,
   type AutomationLike,
+  type FollowupRecord,
+  type FollowupStatus,
   type HistoryEntry,
   type Issue,
   type Options,
@@ -36,8 +43,9 @@ type Ctx = {
   location?: { directory?: string }
   experimental?: {
     automation?: {
-      list(): Promise<unknown>
+      list(input?: unknown): Promise<unknown>
       create(input: unknown): Promise<any>
+      delete?(input: { automationID: string }): Promise<unknown>
     }
   }
   session?: { prompt(input: { sessionID: string; text: string; delivery?: "queue" | "steer" }): Promise<unknown> }
@@ -107,6 +115,7 @@ function asState(raw: unknown): SentinelState | undefined {
     lastAlertAt: typeof obj.lastAlertAt === "number" && Number.isFinite(obj.lastAlertAt) ? obj.lastAlertAt : undefined,
     recoveryFailures: typeof obj.recoveryFailures === "number" && Number.isFinite(obj.recoveryFailures) ? obj.recoveryFailures : undefined,
     recoveryRetryAt: typeof obj.recoveryRetryAt === "number" && Number.isFinite(obj.recoveryRetryAt) ? obj.recoveryRetryAt : undefined,
+    followups: sanitizeFollowups(obj.followups),
   }
 }
 
@@ -212,37 +221,62 @@ export default Plugin.define({
       }
     }
 
+    // One line per transition, rotating between lines, so a burst of issues is never dropped as a whole:
+    // only a single line larger than the cap is skipped.
     async function appendLog(transitions: HistoryEntry[], now: number): Promise<void> {
       if (!options.logFile || transitions.length === 0) return
-      try {
-        await mkdir(nodePath.dirname(options.logFile), { recursive: true })
-        const lines = transitions.map((entry) => JSON.stringify({ at: new Date(now).toISOString(), ...entry })).join("\n") + "\n"
-        const bytes = Buffer.byteLength(lines, "utf-8")
-        if (bytes > options.maxLogBytes) {
-          log("log_file_entry_too_large")
+      let rotated = false
+      for (const entry of transitions) {
+        try {
+          const line = JSON.stringify({ at: new Date(now).toISOString(), ...entry }) + "\n"
+          const bytes = Buffer.byteLength(line, "utf-8")
+          if (bytes > options.maxLogBytes) {
+            log("log_file_entry_too_large")
+            continue
+          }
+          await mkdir(nodePath.dirname(options.logFile), { recursive: true })
+          try {
+            const info = await stat(options.logFile)
+            if (info.size + bytes > options.maxLogBytes) {
+              await rename(options.logFile, `${options.logFile}.1`)
+              rotated = true
+            }
+          } catch (error: any) {
+            if (error?.code !== "ENOENT") throw error
+          }
+          await appendFile(options.logFile, line, "utf-8")
+        } catch {
+          log("log_file_write_failed")
           return
         }
-        try {
-          const info = await stat(options.logFile)
-          if (info.size + bytes > options.maxLogBytes) await rename(options.logFile, `${options.logFile}.1`)
-        } catch (error: any) {
-          if (error?.code !== "ENOENT") throw error
-        }
-        await appendFile(options.logFile, lines, "utf-8")
-      } catch {
-        log("log_file_write_failed")
       }
+      if (rotated) log("log_file_rotated")
     }
 
     let sweepQueue: Promise<unknown> = Promise.resolve()
+    let nextSweepAt: number | undefined
+
+    async function listAutomations(): Promise<AutomationLike[]> {
+      if (!context.experimental?.automation?.list) throw new Error("unavailable")
+      return parseAutomations(await context.experimental.automation.list())
+    }
+
+    async function followupStatuses(): Promise<FollowupStatus[]> {
+      const tracked = state?.followups ?? []
+      if (tracked.length === 0) return []
+      return classifyFollowups(tracked, await listAutomations(), Date.now(), options.graceMs)
+    }
+
+    async function saveFollowups(next: FollowupRecord[]): Promise<void> {
+      await saveState({ ...(state ?? emptyState()), followups: next.length > 0 ? next : undefined })
+    }
 
     async function doSweep(opts: { notify: boolean; persist: boolean; source: string }): Promise<SweepSummary> {
       const now = Date.now()
       let automations: AutomationLike[] = []
       let automationListError = false
       try {
-        if (!context.experimental?.automation?.list) throw new Error("unavailable")
-        automations = parseAutomations(await context.experimental.automation.list())
+        automations = await listAutomations()
       } catch {
         automationListError = true
       }
@@ -258,6 +292,16 @@ export default Plugin.define({
         const result = checkWatch(watch, obs, now, options.tz)
         watchStatuses.push(result.status)
         if (result.issue) issues.push(result.issue)
+      }
+      // Stale-state cleanup: a tracked follow-up whose automation no longer exists (run elsewhere, deleted by hand)
+      // is forgotten. Only when the list succeeded, so an outage never wipes the tracking.
+      if (opts.persist && !automationListError && state?.followups?.length) {
+        const liveIds = new Set(automations.map((a) => a.id))
+        const kept = state.followups.filter((f) => liveIds.has(f.id))
+        if (kept.length !== state.followups.length) {
+          log(`followups_forgotten count=${state.followups.length - kept.length}`)
+          state = { ...state, followups: kept.length > 0 ? kept : undefined }
+        }
       }
       const deliver = opts.notify && options.notify && !options.dryRun && !!options.alertSessionID
       const trackOnly = !deliver
@@ -324,6 +368,7 @@ export default Plugin.define({
             input: { type: "object", properties: { format: { type: "string", enum: ["text", "json"] } }, additionalProperties: false },
             execute: async (input: any) => {
               const summary = await runSweep({ notify: false, persist: false, source: "status" })
+              const followups = await followupStatuses()
               if (input?.format === "json") {
                 return {
                   content: JSON.stringify({
@@ -338,10 +383,18 @@ export default Plugin.define({
                     automations: summary.automations,
                     watches: summary.watches,
                     active: state?.active ?? {},
+                    state: {
+                      lastSweepAt: state?.lastSweepAt,
+                      lastAlertAt: state?.lastAlertAt,
+                      recoveryFailures: state?.recoveryFailures,
+                      recoveryRetryAt: state?.recoveryRetryAt,
+                    },
+                    timer: { intervalMs: options.intervalMs, nextSweepAt },
+                    followups,
                   }),
                 }
               }
-              return { content: formatStatus(summary, options, state) }
+              return { content: formatStatus(summary, options, state, { nextSweepAt, followups }) }
             },
           })
           editor.add({
@@ -425,19 +478,82 @@ export default Plugin.define({
           })
           editor.add({
             name: "automation_sentinel_followup",
-            description: "Schedule a one-shot check automation to the configured alert session after delayMinutes (requires confirm:true and alertSessionID). Creates only an at-trigger prompt automation; never edits other automations. One-shot follow-ups accumulate until removed manually.",
+            description:
+              "Schedule a one-shot check automation to the configured alert session after delayMinutes (action schedule; requires confirm:true and alertSessionID), or manage the follow-ups this plugin created: action list shows their live state; action cancel {id} and action prune (finished follow-ups only) require confirm:true and only ever delete tracked sentinel follow-ups. Never edits other automations.",
             options: { codemode: true },
             input: {
               type: "object",
               properties: {
+                action: { type: "string", enum: ["schedule", "list", "cancel", "prune"] },
                 confirm: { type: "boolean" },
                 delayMinutes: { type: "number" },
                 note: { type: "string" },
+                id: { type: "string" },
               },
-              required: ["confirm"],
               additionalProperties: false,
             },
             execute: async (input: any) => {
+              const action = input?.action ?? "schedule"
+              if (action === "list") {
+                let statuses: FollowupStatus[]
+                try {
+                  statuses = await followupStatuses()
+                } catch {
+                  return { content: "followup list failed: automation list is unavailable" }
+                }
+                if (statuses.length === 0) return { content: "no tracked follow-ups (follow-ups created before tracking, or by hand, are not managed)" }
+                return {
+                  content: statuses
+                    .map((f) => `followup ${f.id} state=${f.state} due=${new Date(f.dueAt).toISOString()} status=${f.status ?? "-"}${f.lastOutcome ? ` lastOutcome=${f.lastOutcome}` : ""}`)
+                    .join("\n") + "\nuse action cancel {id} or action prune (both confirm:true) to remove finished follow-ups",
+                }
+              }
+              if (action === "cancel" || action === "prune") {
+                if (input?.confirm !== true) return { content: `followup ${action} refused: confirm:true is required` }
+                let targets: FollowupStatus[]
+                try {
+                  const statuses = await followupStatuses()
+                  if (action === "cancel") {
+                    const id = typeof input?.id === "string" ? input.id.trim() : ""
+                    if (!id) return { content: "followup cancel refused: id is required" }
+                    const tracked = state?.followups?.some((f) => f.id === id)
+                    if (!tracked) return { content: `followup cancel refused: ${id} is not a tracked sentinel follow-up; this plugin never deletes other automations` }
+                    targets = statuses.filter((f) => f.id === id)
+                  } else {
+                    targets = prunableFollowups(statuses)
+                  }
+                } catch {
+                  return { content: `followup ${action} refused: automation list is unavailable; nothing was deleted` }
+                }
+                const results: string[] = []
+                for (const target of targets) {
+                  if (target.state === "foreign") {
+                    results.push(`skipped ${target.id}: the automation no longer matches the tracked follow-up`)
+                    continue
+                  }
+                  if (target.state === "missing") {
+                    await saveFollowups((state?.followups ?? []).filter((f) => f.id !== target.id))
+                    results.push(`forgotten ${target.id}: its automation no longer exists`)
+                    continue
+                  }
+                  if (!context.experimental?.automation?.delete) {
+                    results.push(`failed ${target.id}: automation delete API is unavailable`)
+                    continue
+                  }
+                  try {
+                    await context.experimental.automation.delete({ automationID: target.id })
+                    await saveFollowups((state?.followups ?? []).filter((f) => f.id !== target.id))
+                    log(`followup_deleted id=${target.id}`)
+                    results.push(`cancelled ${target.id} (was ${target.state})`)
+                  } catch {
+                    log(`followup_delete_failed id=${target.id}`)
+                    results.push(`failed ${target.id}: automation.delete rejected the request`)
+                  }
+                }
+                if (results.length === 0) return { content: action === "prune" ? "prune: no finished follow-ups to remove" : "followup cancel: nothing to remove" }
+                return { content: `${action === "prune" ? "prune" : "followup cancel"}: ${results.join("; ")}` }
+              }
+              if (action !== "schedule") return { content: "followup refused: action must be schedule, list, cancel or prune" }
               if (input?.confirm !== true) return { content: "follow-up refused: confirm:true is required" }
               if (!options.alertSessionID) return { content: "follow-up refused: alertSessionID is not configured" }
               if (!context.experimental?.automation?.create) return { content: "follow-up refused: automation create API is unavailable" }
@@ -445,7 +561,8 @@ export default Plugin.define({
               if (typeof delay !== "number" || !Number.isFinite(delay) || delay <= 0 || delay > 1440) return { content: "follow-up refused: delayMinutes must be greater than 0 and at most 1440" }
               const note = typeof input?.note === "string" ? input.note.trim().slice(0, 500) : ""
               const now = Date.now()
-              const at = new Date(now + delay * 60000).toISOString()
+              const dueAt = now + delay * 60000
+              const at = new Date(dueAt).toISOString()
               const text = `Automation sentinel follow-up: check the current sentinel issues (overdue or failed automations, stale or mismatched artifacts), report what you find, and take only approved action.${note ? ` Note: ${note}` : ""}`
               const name = `Sentinel follow-up ${at.slice(0, 16).replace("T", " ")}Z`
               try {
@@ -454,8 +571,13 @@ export default Plugin.define({
                   trigger: { type: "at", at },
                   action: { type: "prompt", prompt: text, to: { session: options.alertSessionID } },
                 })
-                log("followup_created")
-                return { content: `Scheduled follow-up ${info?.id ?? "(id unavailable)"} at ${at}; target=alertSession nextDueAt=${typeof info?.nextDueAt === "number" ? new Date(info.nextDueAt).toISOString() : at}` }
+                const id = typeof info?.id === "string" && info.id ? info.id : undefined
+                if (id) {
+                  const tracked = [...(state?.followups ?? []), { id, name, sessionID: options.alertSessionID, createdAt: now, dueAt }]
+                  await saveFollowups(tracked.slice(-MAX_TRACKED_FOLLOWUPS))
+                }
+                log(`followup_created${id ? "" : " untracked"}`)
+                return { content: `Scheduled follow-up ${id ?? "(id unavailable; not tracked for cancel/prune)"} at ${at}; target=alertSession nextDueAt=${typeof info?.nextDueAt === "number" ? new Date(info.nextDueAt).toISOString() : at}\nManage it with automation_sentinel_followup action list|cancel|prune (cancel/prune need confirm:true).` }
               } catch {
                 log("followup_failed reason=automation_create")
                 return { content: "follow-up failed: automation.create rejected the request (session may be in another project or automations disabled)" }
@@ -468,9 +590,12 @@ export default Plugin.define({
 
     let timer: any
     if (options.intervalMs > 0) {
-      timer = setInterval(() => {
+      const tick = () => {
+        nextSweepAt = Date.now() + options.intervalMs
         void runSweep({ notify: true, persist: true, source: "timer" }).catch(() => log("sweep_failed source=timer"))
-      }, options.intervalMs)
+      }
+      nextSweepAt = Date.now() + options.intervalMs
+      timer = setInterval(tick, options.intervalMs)
       if (timer && typeof timer.unref === "function") timer.unref()
     }
     log(`active intervalMs=${options.intervalMs} graceMs=${options.graceMs} cooldownMs=${options.cooldownMs} watches=${watches.length} expected=${options.expectedAutomations.length} notify=${options.notify} dryRun=${options.dryRun} alertSession=${options.alertSessionID ? "configured" : "none"}`)

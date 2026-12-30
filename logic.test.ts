@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import {
   checkWatch,
+  classifyFollowups,
   dottedField,
   emptyState,
   evaluateAutomations,
@@ -8,9 +9,11 @@ import {
   formatHistory,
   formatStatus,
   parseAutomations,
+  prunableFollowups,
   reconcile,
   resolveEquals,
   revertDeliveryFailure,
+  sanitizeFollowups,
   todayInTz,
   validateOptions,
   validateWatch,
@@ -155,6 +158,48 @@ describe("automation health", () => {
     expect(keys).toContain("automation:a4:not-active")
     expect(issues.every((i) => !JSON.stringify(i).includes("lastOutput"))).toBe(true)
   })
+  test("disabled and expired outcomes are flagged with exact reasons; fired and done rows are not overdue", () => {
+    const o = opts({ graceMs: 60000 })
+    const automations = [
+      // OpenCode keeps the past due time on a disabled row so it also reads as overdue; the outcome names the cause.
+      { id: "d1", name: "Disabled", status: "active", trigger: { type: "cron" }, nextDueAt: NOW - 120000, lastOutcome: "disabled", lastOutput: "secret output" },
+      { id: "e1", name: "Expired", status: "done", trigger: { type: "at" }, lastOutcome: "expired" },
+      { id: "f1", name: "Fired", status: "done", trigger: { type: "at" }, lastOutcome: "fired" },
+      { id: "p1", name: "Paused failed", status: "paused", trigger: { type: "cron" }, nextDueAt: NOW - 99999999, lastOutcome: "failed" },
+    ]
+    const { statuses, issues } = evaluateAutomations(automations, o, NOW)
+    const byKey = Object.fromEntries(issues.map((i) => [i.key, i]))
+    expect(byKey["automation:d1:disabled"]).toMatchObject({ severity: "error" })
+    expect(byKey["automation:d1:disabled"].message).toBe('automation "Disabled" (d1) did not run: automations are disabled for its directory')
+    expect(byKey["automation:d1:overdue"]).toBeDefined()
+    expect(byKey["automation:e1:expired"]).toMatchObject({ severity: "warn" })
+    expect(byKey["automation:p1:failed"]).toMatchObject({ severity: "error" })
+    expect(Object.keys(byKey).filter((k) => k.startsWith("automation:f1"))).toEqual([])
+    expect(Object.keys(byKey).filter((k) => k.startsWith("automation:e1"))).toEqual(["automation:e1:expired"])
+    expect(issues.some((i) => i.message.includes("secret output"))).toBe(false)
+    expect(statuses.find((s) => s.id === "e1").nextDueAt).toBeUndefined()
+  })
+})
+
+describe("follow-up tracking helpers", () => {
+  const tracked = (id: string, dueAt = NOW + 60000) => ({ id, name: `Sentinel follow-up ${id}`, sessionID: "ses_alert", createdAt: NOW - 1000, dueAt })
+  const live = (id: string, extra: Record<string, unknown> = {}) => ({ id, name: `Sentinel follow-up ${id}`, status: "active", trigger: { type: "at", at: "x" }, action: { type: "prompt", prompt: "p", to: { session: "ses_alert" } }, ...extra })
+  test("classifyFollowups reports pending, overdue, done, paused, missing and foreign; prune selects done/missing only", () => {
+    const statuses = classifyFollowups(
+      [tracked("a"), tracked("b", NOW - 999999), tracked("c"), tracked("d"), tracked("e"), tracked("f")],
+      [live("a"), live("b"), live("c", { status: "done", lastOutcome: "fired" }), live("d", { status: "paused" }), live("f", { name: "Renamed" }), { id: "other", name: "Sentinel follow-up a", status: "done", trigger: { type: "at" }, action: { type: "prompt" } }],
+      NOW,
+      60000,
+    )
+    expect(Object.fromEntries(statuses.map((s) => [s.id, s.state]))).toEqual({ a: "pending", b: "overdue", c: "done", d: "paused", e: "missing", f: "foreign" })
+    expect(statuses.find((s) => s.id === "c")).toMatchObject({ status: "done", lastOutcome: "fired" })
+    expect(prunableFollowups(statuses).map((s) => s.id)).toEqual(["c", "e"])
+  })
+  test("sanitizeFollowups drops malformed and duplicate records and keeps well-formed ones", () => {
+    expect(sanitizeFollowups("x")).toBeUndefined()
+    expect(sanitizeFollowups([])).toBeUndefined()
+    expect(sanitizeFollowups([null, { id: "a" }, { id: "a", name: "n", sessionID: "s", createdAt: 1, dueAt: 2, extra: 1 }, { id: "a", name: "dup", sessionID: "s", createdAt: 1, dueAt: 2 }])).toEqual([{ id: "a", name: "n", sessionID: "s", createdAt: 1, dueAt: 2 }])
+  })
 })
 
 describe("reconcile state", () => {
@@ -272,5 +317,16 @@ describe("formatting", () => {
     expect(formatHistory([{ at: NOW, type: "alert", key: "k", message: "m" }], 5)).toContain("alert k m")
     expect(formatHistory([{ at: NOW, type: "alert", key: "a" }, { at: NOW, type: "alert", key: "b" }], 1)).not.toContain("alert a")
     expect(formatHistory([null as any, { at: NOW, type: "alert", key: "ok" }], 5)).toContain("alert ok")
+  })
+  test("formatStatus adds sweep, timer, delivery and follow-up context", () => {
+    const o = opts({})
+    const base = { at: NOW, automations: [], watches: [], issues: [], toAlert: [], recovered: [], suppressed: 0, delivered: false }
+    const plain = formatStatus(base, o, { version: 1, active: {}, history: [], lastSweepAt: NOW - 5000, lastAlertAt: NOW - 60000 })
+    expect(plain).toContain(`sweep lastPersisted=${new Date(NOW - 5000).toISOString()} (5s ago) timer=intervalMs=60000 next=-`)
+    expect(plain).toContain(`delivery mode=on lastAlertAt=${new Date(NOW - 60000).toISOString()} pendingAlerts=0 backoff=0 nextRetry=- recoveryRetry=-`)
+    expect(plain).not.toContain("followups tracked=")
+    const off = formatStatus(base, { ...o, intervalMs: 0 }, undefined, { nextSweepAt: NOW + 1, followups: [] })
+    expect(off).toContain("sweep lastPersisted=- timer=off")
+    expect(off).toContain("followups tracked=0 pending=0 overdue=0 done=0 paused=0 missing=0 foreign=0")
   })
 })
